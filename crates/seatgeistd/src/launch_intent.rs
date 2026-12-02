@@ -4,7 +4,7 @@ use crate::{
     safety_runtime::{ApprovalStore, PanicStopState},
 };
 use anyhow::{Context, Result, bail};
-use libseatgeist::{JournalClientContext, LaunchIntentStatus, SafetyClass};
+use libseatgeist::{JournalClientContext, LaunchIntentStatus, SafetyClass, WindowInfo};
 use std::{
     collections::HashMap,
     fs,
@@ -112,6 +112,20 @@ fn controller(client: Option<&JournalClientContext>) -> Result<Identity> {
             .context("launch intent requires trusted peer pid")?,
     )?;
     identity(peer.parent)
+}
+
+#[derive(Debug)]
+pub(crate) struct ConfirmedLaunchOwner {
+    controller: ProcessPin,
+    child: ProcessPin,
+}
+
+impl ConfirmedLaunchOwner {
+    pub(crate) fn matches(&self, client: Option<&JournalClientContext>) -> bool {
+        controller(client).is_ok_and(|owner| owner == self.controller.identity)
+            && self.controller.live()
+            && self.child.live()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -284,12 +298,42 @@ impl LaunchIntentStore {
             lease.deadline.saturating_duration_since(Instant::now()),
         ))
     }
-    pub(crate) fn remove_owned(
+    pub(crate) fn confirm_owned(
         &self,
         id: &str,
         client: Option<&JournalClientContext>,
-        completed: bool,
+        window: &WindowInfo,
+        focus_preserved: bool,
+    ) -> Result<(LaunchIntentStatus, ConfirmedLaunchOwner)> {
+        let lease = self.take_owned(id, client)?;
+        if !lease.live() {
+            bail!("launch identity or authorization expired before confirmation");
+        }
+        if lease.window_id.as_deref() != Some(window.id.as_str())
+            || window.pid != Some(lease.child.identity.pid)
+            || window.app_id.as_deref().is_none_or(str::is_empty)
+            || !focus_preserved
+        {
+            bail!("launch intent confirmation identity or focus mismatch");
+        }
+        Ok((
+            lease.status,
+            ConfirmedLaunchOwner {
+                controller: lease.controller,
+                child: lease.child,
+            },
+        ))
+    }
+
+    pub(crate) fn cancel_owned(
+        &self,
+        id: &str,
+        client: Option<&JournalClientContext>,
     ) -> Result<LaunchIntentStatus> {
+        Ok(self.take_owned(id, client)?.status)
+    }
+
+    fn take_owned(&self, id: &str, client: Option<&JournalClientContext>) -> Result<Lease> {
         let owner = controller(client)?;
         let mut leases = self
             .0
@@ -301,10 +345,7 @@ impl LaunchIntentStore {
         if owner != lease.controller.identity {
             bail!("launch intent controller mismatch");
         }
-        if completed && !lease.live() {
-            bail!("launch identity or authorization expired before confirmation");
-        }
-        Ok(leases.remove(id).unwrap().status)
+        Ok(leases.remove(id).unwrap())
     }
     pub(crate) fn discard(&self, id: &str) -> bool {
         self.0
@@ -390,11 +431,11 @@ mod tests {
         foreign.pid = Some(std::process::id());
         assert!(
             store
-                .remove_owned(&status.launch_id, Some(&foreign), false)
+                .cancel_owned(&status.launch_id, Some(&foreign))
                 .is_err()
         );
         store
-            .remove_owned(&status.launch_id, Some(&client), false)
+            .cancel_owned(&status.launch_id, Some(&client))
             .unwrap();
         assert!(!store.validate(&status.launch_id, child.0.id(), "app", "w"));
     }
@@ -465,5 +506,124 @@ mod tests {
         client.tool = Some("seatgeist-mcp".into());
         assert!(controller(Some(&client)).is_err());
         assert!(controller(None).is_err());
+    }
+
+    #[tokio::test]
+    async fn confirmed_cleanup_follows_the_live_controller_across_cli_invocations() {
+        let wait_peer = Held::new();
+        let mut child = Held::new();
+        let wait_client = cli(&wait_peer);
+        let intents = LaunchIntentStore::default();
+        let intent = intents
+            .reserve(
+                child.0.id(),
+                identity(child.0.id()).unwrap().start,
+                "app".into(),
+                30000,
+                Some(&wait_client),
+                safety(),
+            )
+            .unwrap();
+        let window = WindowInfo {
+            id: "pinned-window".into(),
+            title: "Pending sign-in".into(),
+            app_id: Some("app".into()),
+            pid: Some(child.0.id()),
+            geometry: None,
+            monitor_id: None,
+        };
+        assert!(intents.validate(&intent.launch_id, child.0.id(), "app", &window.id));
+        let (_, owner) = intents
+            .confirm_owned(&intent.launch_id, Some(&wait_client), &window, true)
+            .unwrap();
+        let windows = crate::launched_window::LaunchedWindowStore::default();
+        windows.record_controller(&window, owner).await;
+        drop(wait_peer);
+
+        let close_peer = Held::new();
+        let close_client = cli(&close_peer);
+        assert!(
+            windows
+                .is_owned_exact(&window, Some(&close_client), false)
+                .await
+        );
+        assert!(
+            !windows
+                .is_owned_exact(&window, Some(&wait_client), false)
+                .await
+        );
+        let mut untrusted = close_client.clone();
+        untrusted.tool = Some("seatgeist-mcp".into());
+        assert!(
+            !windows
+                .is_owned_exact(&window, Some(&untrusted), false)
+                .await
+        );
+        untrusted = close_client.clone();
+        untrusted.pid = Some(std::process::id());
+        assert!(
+            !windows
+                .is_owned_exact(&window, Some(&untrusted), false)
+                .await
+        );
+        for replacement in [
+            WindowInfo {
+                id: "second-window".into(),
+                ..window.clone()
+            },
+            WindowInfo {
+                app_id: Some("other-app".into()),
+                ..window.clone()
+            },
+            WindowInfo {
+                pid: Some(close_peer.0.id()),
+                ..window.clone()
+            },
+        ] {
+            assert!(
+                !windows
+                    .is_owned_exact(&replacement, Some(&close_client), false)
+                    .await
+            );
+        }
+        child.0.kill().unwrap();
+        child.0.wait().unwrap();
+        assert!(
+            !windows
+                .is_owned_exact(&window, Some(&close_client), false)
+                .await
+        );
+    }
+
+    #[test]
+    fn confirmation_cannot_grant_cleanup_for_another_window_of_the_same_child() {
+        let peer = Held::new();
+        let child = Held::new();
+        let client = cli(&peer);
+        let store = LaunchIntentStore::default();
+        let status = store
+            .reserve(
+                child.0.id(),
+                identity(child.0.id()).unwrap().start,
+                "app".into(),
+                30000,
+                Some(&client),
+                safety(),
+            )
+            .unwrap();
+        assert!(store.validate(&status.launch_id, child.0.id(), "app", "original"));
+        let other_window = WindowInfo {
+            id: "other-window".into(),
+            title: String::new(),
+            app_id: Some("app".into()),
+            pid: Some(child.0.id()),
+            geometry: None,
+            monitor_id: None,
+        };
+        assert!(
+            store
+                .confirm_owned(&status.launch_id, Some(&client), &other_window, true)
+                .is_err()
+        );
     }
 }

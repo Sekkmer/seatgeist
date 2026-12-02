@@ -71,6 +71,22 @@ nonpositive PIDs and converts valid values to its unsigned kernel PID identity.
 An older daemon expecting `suss` rejects that callback before placement; an arm
 acknowledgement alone therefore never proves window placement or focus retention.
 
+After confirmation, the same controller can close just that window from a
+fresh direct CLI child, even if the Viewer is still signing in and has no
+capture session. Use the confirmed UUID and a fresh physical active-window
+guard:
+
+```sh
+seatgeist-cli close --window "$confirmed_window_uuid" \
+  --expected-active-window "$current_active_window_uuid"
+```
+
+The short-lived cleanup lease matches the confirmed UUID, app ID and PID and
+requires the original controller and Viewer process generations to be alive.
+It supplies scoped approval for a destructive-action Prompt. An explicit
+Deny, panic-stop, protected-app policy, and the normal focus guard still apply.
+Ordinary launch cleanup retains its existing peer and session requirements.
+
 This handshake must follow admission, so queuing for GPU/CPU capacity cannot
 consume the30-second compositor window. Keep the handshake automated and bounded;
 do not hold an admission reservation across human input. The final GUI consumer

@@ -4,7 +4,10 @@ use anyhow::Result;
 use libseatgeist::{JournalClientContext, WindowInfo};
 use tokio::sync::Mutex;
 
-use crate::{interaction::DEFAULT_SESSION_TTL, session_owner::SessionOwner};
+use crate::{
+    interaction::DEFAULT_SESSION_TTL, launch_intent::ConfirmedLaunchOwner,
+    session_owner::SessionOwner,
+};
 
 #[derive(Clone, Default)]
 pub(crate) struct LaunchedWindowStore {
@@ -17,13 +20,18 @@ impl fmt::Debug for LaunchedWindowStore {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct LaunchedWindowLease {
     app_id: Option<String>,
     pid: Option<u32>,
-    owner: SessionOwner,
-    owner_process_pid: u32,
+    owner: LaunchOwner,
     expires_at: tokio::time::Instant,
+}
+
+#[derive(Debug)]
+enum LaunchOwner {
+    Peer(SessionOwner),
+    Controller(ConfirmedLaunchOwner),
 }
 
 impl LaunchedWindowStore {
@@ -33,9 +41,15 @@ impl LaunchedWindowStore {
         client: Option<&JournalClientContext>,
     ) -> Result<()> {
         let owner = SessionOwner::from_client(client)?;
-        let owner_process_pid = client
-            .and_then(|client| client.pid)
-            .ok_or_else(|| anyhow::anyhow!("launch ownership requires a trusted Unix peer pid"))?;
+        self.insert(window, LaunchOwner::Peer(owner)).await;
+        Ok(())
+    }
+
+    pub(crate) async fn record_controller(&self, window: &WindowInfo, owner: ConfirmedLaunchOwner) {
+        self.insert(window, LaunchOwner::Controller(owner)).await;
+    }
+
+    async fn insert(&self, window: &WindowInfo, owner: LaunchOwner) {
         let mut windows = self.windows.lock().await;
         prune_expired(&mut windows);
         windows.insert(
@@ -44,31 +58,32 @@ impl LaunchedWindowStore {
                 app_id: window.app_id.clone(),
                 pid: window.pid,
                 owner,
-                owner_process_pid,
                 expires_at: tokio::time::Instant::now() + DEFAULT_SESSION_TTL,
             },
         );
-        Ok(())
     }
 
     pub(crate) async fn is_owned_exact(
         &self,
         window: &WindowInfo,
         client: Option<&JournalClientContext>,
+        retained_session: bool,
     ) -> bool {
-        let Ok(owner) = SessionOwner::from_client(client) else {
-            return false;
-        };
-        let Some(owner_process_pid) = client.and_then(|client| client.pid) else {
-            return false;
-        };
         let mut windows = self.windows.lock().await;
         prune_expired(&mut windows);
         windows.get(&window.id).is_some_and(|lease| {
-            lease.owner.identity() == owner.identity()
-                && lease.owner_process_pid == owner_process_pid
-                && lease.app_id == window.app_id
+            lease.app_id == window.app_id
                 && lease.pid == window.pid
+                && match &lease.owner {
+                    LaunchOwner::Peer(owner) => {
+                        retained_session
+                            && SessionOwner::from_client(client).is_ok_and(|requester| {
+                                owner.identity() == requester.identity()
+                                    && owner.pid() == requester.pid()
+                            })
+                    }
+                    LaunchOwner::Controller(owner) => owner.matches(client),
+                }
         })
     }
 
@@ -128,12 +143,29 @@ mod tests {
             .record(&original, Some(&client(10)))
             .await
             .expect("launch ownership records");
-        assert!(store.is_owned_exact(&original, Some(&client(10))).await);
-        assert!(!store.is_owned_exact(&original, Some(&client(11))).await);
+        assert!(
+            store
+                .is_owned_exact(&original, Some(&client(10)), true)
+                .await
+        );
+        assert!(
+            !store
+                .is_owned_exact(&original, Some(&client(11)), true)
+                .await
+        );
+        assert!(
+            !store
+                .is_owned_exact(&original, Some(&client(10)), false)
+                .await
+        );
 
         let mut changed = original.clone();
         changed.pid = Some(43);
-        assert!(!store.is_owned_exact(&changed, Some(&client(10))).await);
+        assert!(
+            !store
+                .is_owned_exact(&changed, Some(&client(10)), true)
+                .await
+        );
     }
 
     #[tokio::test]
@@ -145,7 +177,7 @@ mod tests {
             .await
             .expect("launch ownership records");
         store.expire_for_test(&window.id).await;
-        assert!(!store.is_owned_exact(&window, Some(&client(10))).await);
+        assert!(!store.is_owned_exact(&window, Some(&client(10)), true).await);
     }
 
     #[tokio::test]
@@ -156,7 +188,15 @@ mod tests {
             .record(&window, Some(&cli_client(10)))
             .await
             .expect("launch ownership records");
-        assert!(store.is_owned_exact(&window, Some(&cli_client(10))).await);
-        assert!(!store.is_owned_exact(&window, Some(&cli_client(11))).await);
+        assert!(
+            store
+                .is_owned_exact(&window, Some(&cli_client(10)), true)
+                .await
+        );
+        assert!(
+            !store
+                .is_owned_exact(&window, Some(&cli_client(11)), true)
+                .await
+        );
     }
 }

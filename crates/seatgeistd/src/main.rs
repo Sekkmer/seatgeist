@@ -2182,7 +2182,14 @@ async fn handle_request_inner(
     ) || (is_control_safety_class(&safety_class)
         && !matches!(request, DaemonRequest::CloseWindow(_)));
     *dispatch_started = true;
-    let response = execute_request(request, runtime, response_options, client).await;
+    let response = execute_request(
+        request,
+        runtime,
+        response_options,
+        client,
+        scoped_owned_cleanup,
+    )
+    .await;
     let mut response = finish_post_action(response, prepared_post_action, runtime).await;
     if keeps_session_alive && response.ok() {
         for session_id in &session_ids {
@@ -2235,6 +2242,7 @@ async fn execute_request(
     runtime: &DaemonRuntime,
     response_options: Option<&DaemonResponseOptions>,
     client: Option<&JournalClientContext>,
+    scoped_owned_cleanup: bool,
 ) -> DaemonResponse {
     let post_action = response_options.and_then(|options| options.post_action.as_ref());
     match request {
@@ -3238,10 +3246,12 @@ async fn execute_request(
                 Err(err) => daemon_error(err),
             }
         }
-        DaemonRequest::CloseWindow(request) => match close_window(request, runtime).await {
-            Ok(result) => DaemonResponse::Action(Box::new(result)),
-            Err(err) => daemon_error_with_kind(err, ErrorKind::TargetMismatch),
-        },
+        DaemonRequest::CloseWindow(request) => {
+            match close_window(request, runtime, client, scoped_owned_cleanup).await {
+                Ok(result) => DaemonResponse::Action(Box::new(result)),
+                Err(err) => daemon_error_with_kind(err, ErrorKind::TargetMismatch),
+            }
+        }
         DaemonRequest::MoveWindow(request) => {
             match move_window(request, runtime.window_backend.as_ref()).await {
                 Ok(result) => DaemonResponse::Action(Box::new(result)),
@@ -4038,33 +4048,41 @@ async fn exact_owned_cleanup_authorized(
     let DaemonRequest::CloseWindow(request) = request else {
         return false;
     };
-    let Some(session_id) = request.session_id.as_deref() else {
-        return false;
-    };
-    if runtime
-        .capture_session_store
-        .require_owner(session_id, client)
-        .await
-        .is_err()
-    {
-        return false;
-    }
     let Ok(windows) = runtime.window_backend.list_windows().await else {
         return false;
     };
-    let Ok(pinned) = runtime
-        .interaction_session_store
-        .resolve(session_id, &windows)
-        .await
-    else {
-        return false;
+    let target = if let Some(session_id) = request.session_id.as_deref() {
+        if runtime
+            .capture_session_store
+            .require_owner(session_id, client)
+            .await
+            .is_err()
+        {
+            return false;
+        }
+        let Ok(pinned) = runtime
+            .interaction_session_store
+            .resolve(session_id, &windows)
+            .await
+        else {
+            return false;
+        };
+        if pinned.window.id != request.window_id {
+            return false;
+        }
+        pinned.window
+    } else {
+        let Some(window) = windows
+            .into_iter()
+            .find(|window| window.id == request.window_id)
+        else {
+            return false;
+        };
+        window
     };
-    if pinned.window.id != request.window_id {
-        return false;
-    }
     runtime
         .launched_window_store
-        .is_owned_exact(&pinned.window, client)
+        .is_owned_exact(&target, client, request.session_id.is_some())
         .await
 }
 
@@ -5223,6 +5241,8 @@ async fn focus_window(
 async fn close_window(
     request: CloseWindowRequest,
     runtime: &DaemonRuntime,
+    client: Option<&JournalClientContext>,
+    scoped_owned_cleanup: bool,
 ) -> Result<ActionResult> {
     if request.window_id.trim().is_empty() {
         bail!("window id must not be empty");
@@ -5261,6 +5281,20 @@ async fn close_window(
         target.app_id.as_deref(),
         "exact close target",
     )?;
+    if scoped_owned_cleanup {
+        // The live target and controller must still match after the focus and session checks.
+        let authorized = runtime
+            .launched_window_store
+            .is_owned_exact(&target, client, request.session_id.is_some())
+            .await;
+        enforce_safety_class(
+            &runtime.policy,
+            &runtime.approval_store,
+            "close_window",
+            SafetyClass::DestructiveAction,
+            authorized,
+        )?;
+    }
     runtime
         .window_backend
         .close_window(target.id.clone())
@@ -5503,16 +5537,16 @@ async fn launch_intent_request(
             let outcome = queue.finish_launch_window(ticket, remaining).await;
             match outcome {
                 Ok(outcome) => {
-                    let mut status = queue
-                        .launch_intents
-                        .remove_owned(&launch_id, client, true)?;
-                    if outcome.window.pid != Some(status.child_pid) || !outcome.focus_preserved {
-                        bail!("launch intent confirmation identity or focus mismatch");
-                    }
+                    let (mut status, owner) = queue.launch_intents.confirm_owned(
+                        &launch_id,
+                        client,
+                        &outcome.window,
+                        outcome.focus_preserved,
+                    )?;
                     runtime
                         .launched_window_store
-                        .record(&outcome.window, client)
-                        .await?;
+                        .record_controller(&outcome.window, owner)
+                        .await;
                     status.state = "confirmed".into();
                     status.window = Some(outcome.window);
                     status.focus_preserved = Some(true);
@@ -5526,9 +5560,7 @@ async fn launch_intent_request(
             }
         }
         LaunchIntentRequest::Cancel { launch_id } => {
-            let mut status = queue
-                .launch_intents
-                .remove_owned(&launch_id, client, false)?;
+            let mut status = queue.launch_intents.cancel_owned(&launch_id, client)?;
             queue.cancel_launch_window(&launch_id)?;
             status.state = "cancelled".into();
             Ok(status)
