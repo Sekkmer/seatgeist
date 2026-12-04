@@ -86,6 +86,10 @@ requires the original controller and Viewer process generations to be alive.
 It supplies scoped approval for a destructive-action Prompt. An explicit
 Deny, panic-stop, protected-app policy, and the normal focus guard still apply.
 Ordinary launch cleanup retains its existing peer and session requirements.
+If KWin reports that it dispatched the close but the window is still present
+at the bridge's first check, the daemon continues its existing two-second
+check for the exact UUID to disappear. It sends the close once and requires
+window absence before returning a successful receipt.
 
 This handshake must follow admission, so queuing for GPU/CPU capacity cannot
 consume the30-second compositor window. Keep the handshake automated and bounded;

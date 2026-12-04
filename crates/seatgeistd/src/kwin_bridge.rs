@@ -26,6 +26,8 @@ const KWIN_SERVICE: &str = "org.kde.KWin";
 const PATH: &str = "/org/seatgeist/KWinBridge1";
 const INTERFACE: &str = "org.seatgeist.KWinBridge1";
 const WINDOW_ACTION_TIMEOUT: Duration = Duration::from_secs(3);
+const CLOSE_STILL_PRESENT: &str =
+    "exact target window remained open after compositor close request";
 const ACTION_LONG_POLL_TIMEOUT: Duration = Duration::from_secs(2);
 const SCRIPT_HEARTBEAT_TTL: Duration = Duration::from_secs(5);
 const BRIDGE_OWNERSHIP_CHECK_INTERVAL: Duration = Duration::from_secs(1);
@@ -146,6 +148,12 @@ struct WindowActionResult {
     pid: Option<u32>,
     monitor_id: Option<String>,
     focus_preserved: Option<bool>,
+}
+
+impl WindowActionResult {
+    fn close_dispatched_but_unsettled(&self) -> bool {
+        !self.ok && self.error.as_deref() == Some(CLOSE_STILL_PRESENT)
+    }
 }
 
 impl WindowActionQueue {
@@ -303,7 +311,9 @@ impl WindowActionQueue {
                 );
             }
         };
-        if !result.ok {
+        // The script emits this reply only after dispatching the close. Let
+        // the daemon's exact-UUID absence check observe the rest of teardown.
+        if !result.ok && !result.close_dispatched_but_unsettled() {
             bail!(
                 "KWin close failed: {}",
                 result.error.as_deref().unwrap_or("unknown script error")
@@ -635,9 +645,7 @@ impl WindowActionQueue {
         self.take()
     }
 
-    fn complete(&self, payload: &str) -> Result<()> {
-        let result: WindowActionResult =
-            serde_json::from_str(payload).context("parse KWin action result")?;
+    fn complete(&self, result: WindowActionResult) -> Result<()> {
         let sender = self
             .inner
             .lock()
@@ -847,9 +855,20 @@ impl Bridge {
             .map_err(|err| zbus::fdo::Error::Failed(err.to_string()))
     }
 
-    async fn complete_action(&self, payload: &str) -> zbus::fdo::Result<()> {
+    async fn complete_action(
+        &self,
+        payload: &str,
+        #[zbus(connection)] connection: &zbus::Connection,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+    ) -> zbus::fdo::Result<()> {
+        let result: WindowActionResult = serde_json::from_str(payload)
+            .context("parse KWin action result")
+            .map_err(|err| zbus::fdo::Error::Failed(err.to_string()))?;
+        if result.close_dispatched_but_unsettled() {
+            verified_kwin_caller(connection, &header).await?;
+        }
         self.window_action_queue
-            .complete(payload)
+            .complete(result)
             .map_err(|err| zbus::fdo::Error::Failed(err.to_string()))
     }
 
@@ -1582,12 +1601,12 @@ mod tests {
 
         queue
             .complete(
-                &serde_json::json!({
+                serde_json::from_value(serde_json::json!({
                     "id": action["id"],
                     "ok": true,
                     "geometry": {"x": 10, "y": 20, "width": 1280, "height": 720}
-                })
-                .to_string(),
+                }))
+                .expect("valid resize reply"),
             )
             .expect("completion is accepted");
         let geometry = resize
@@ -1645,41 +1664,86 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn exact_close_round_trips_the_requested_kwin_uuid() {
-        let queue = WindowActionQueue::default();
-        queue.set_registered(true);
-        queue
-            .register_script_capabilities("resize_window,move_window,launch_window,close_window")
-            .expect("capability registration succeeds");
-        let close_queue = queue.clone();
-        let close = tokio::spawn(async move {
-            close_queue
-                .close_window("{d9ba63dd-1081-42c7-90cf-6f7c1c26e009}")
-                .await
-        });
+    async fn exact_close_waits_only_after_dispatch_and_confirms_only_absence() {
+        use seatgeist_backend::WindowBackend;
+        use seatgeist_testkit::{MockWindowBackend, sample_window};
 
-        tokio::task::yield_now().await;
-        let payload = queue.take().expect("close action is queued");
-        let action: serde_json::Value = serde_json::from_str(&payload).expect("valid JSON");
-        assert_eq!(action["action"], "close_window");
-        assert_eq!(
-            action["window_id"],
-            "{d9ba63dd-1081-42c7-90cf-6f7c1c26e009}"
-        );
-        queue
-            .complete(
-                &serde_json::json!({
+        let target = WindowInfo {
+            id: "{d9ba63dd-1081-42c7-90cf-6f7c1c26e009}".into(),
+            ..sample_window()
+        };
+        let other = WindowInfo {
+            id: "{2592c932-d96b-4a80-aa97-f2874fcb0457}".into(),
+            ..target.clone()
+        };
+        for (bridge_error, retire_after_ms, expected_error) in [
+            (None, Some(0), None),
+            (Some(CLOSE_STILL_PRESENT), Some(75), None),
+            (
+                Some(CLOSE_STILL_PRESENT),
+                None,
+                Some("exact close was not confirmed"),
+            ),
+            (
+                Some("window not found"),
+                Some(0),
+                Some("KWin close failed: window not found"),
+            ),
+            (
+                Some("window does not support exact compositor close"),
+                Some(0),
+                Some("KWin close failed: window does not support exact compositor close"),
+            ),
+            (
+                Some("QTimer is unavailable for close verification"),
+                Some(0),
+                Some("KWin close failed: QTimer is unavailable"),
+            ),
+        ] {
+            let queue = WindowActionQueue::default();
+            queue.set_registered(true);
+            queue
+                .register_script_capabilities("close_window")
+                .expect("capability registration succeeds");
+            let backend =
+                MockWindowBackend::new(vec![target.clone(), other.clone()], Some(other.clone()));
+            let close = async {
+                queue.close_window(&target.id).await?;
+                crate::wait_for_closed_window(&backend, &target.id).await
+            };
+            let bridge = async {
+                let payload = queue.take_wait().await.expect("close action is queued");
+                let action: serde_json::Value = serde_json::from_str(&payload).expect("valid JSON");
+                assert_eq!(action["action"], "close_window");
+                assert_eq!(action["window_id"], target.id);
+                // Absence alone cannot turn a pre-dispatch refusal into success.
+                if retire_after_ms == Some(0) {
+                    backend.close_window(target.id.clone()).await.unwrap();
+                }
+                let result = serde_json::from_value(serde_json::json!({
                     "id": action["id"],
-                    "ok": true,
-                    "window_id": action["window_id"]
-                })
-                .to_string(),
-            )
-            .expect("close completion is accepted");
-        close
-            .await
-            .expect("close task joins")
-            .expect("exact close confirms");
+                    "ok": bridge_error.is_none(),
+                    "error": bridge_error,
+                    "window_id": bridge_error.is_none().then_some(&target.id),
+                }))
+                .expect("valid close reply");
+                queue
+                    .complete(result)
+                    .expect("close completion is accepted");
+                if let Some(delay) = retire_after_ms.filter(|delay| *delay > 0) {
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                    backend.close_window(target.id.clone()).await.unwrap();
+                }
+            };
+            let (outcome, ()) = tokio::join!(close, bridge);
+            if let Some(expected) = expected_error {
+                assert!(outcome.unwrap_err().to_string().contains(expected));
+            } else {
+                assert_eq!(outcome.unwrap(), vec![other.clone()]);
+            }
+            assert!(queue.take().expect("queue remains readable").is_empty());
+            assert_eq!(backend.active_window().await.unwrap(), Some(other.clone()));
+        }
     }
 
     #[tokio::test]
@@ -1726,7 +1790,7 @@ mod tests {
         });
         queue
             .complete(
-                &serde_json::json!({
+                serde_json::from_value(serde_json::json!({
                     "id": id,
                     "ok": true,
                     "geometry": {"x": 1500, "y": 20, "width": 400, "height": 300},
@@ -1735,8 +1799,8 @@ mod tests {
                     "title": "KCalc",
                     "pid": 84,
                     "focus_preserved": true
-                })
-                .to_string(),
+                }))
+                .expect("valid launch reply"),
             )
             .expect("launch completion is accepted");
         let outcome = finish

@@ -5301,24 +5301,7 @@ async fn close_window(
         .await
         .map_err(anyhow::Error::msg)?;
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-    let windows_after = loop {
-        let windows = runtime
-            .window_backend
-            .list_windows()
-            .await
-            .map_err(anyhow::Error::msg)?;
-        if !windows.iter().any(|window| window.id == target.id) {
-            break windows;
-        }
-        if tokio::time::Instant::now() >= deadline {
-            bail!(
-                "exact close was not confirmed: target KWin window {} remains present",
-                target.id
-            );
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    };
+    let windows_after = wait_for_closed_window(runtime.window_backend.as_ref(), &target.id).await?;
     if let Some(session_id) = request.session_id.as_deref() {
         if let Err(err) = runtime
             .capture_session_store
@@ -5369,6 +5352,23 @@ async fn close_window(
             runtime.window_backend.backend_name(),
         )),
     })
+}
+
+async fn wait_for_closed_window(
+    backend: &dyn WindowBackend,
+    window_id: &str,
+) -> Result<Vec<WindowInfo>> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let windows = backend.list_windows().await.map_err(anyhow::Error::msg)?;
+        if !windows.iter().any(|window| window.id == window_id) {
+            return Ok(windows);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            bail!("exact close was not confirmed: target KWin window {window_id} remains present");
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 async fn move_window(
