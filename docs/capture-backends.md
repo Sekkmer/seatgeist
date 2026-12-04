@@ -147,6 +147,8 @@ UUID again and writes compositor-rendered window pixels through a bounded file
 descriptor. This path opens no portal chooser, creates no ScreenCast/PipeWire
 stream, reports `backend=kwin_screenshot2_window`, and is not occlusion-prone.
 Repeated `snapshot` and `wait` calls recapture only the pinned window.
+Seatgeist decodes Qt's premultiplied ARGB32 and RGBA8888 pixel formats.
+Other formats fail the capture request.
 
 KWin restricts this interface by executable desktop metadata. The local install
 creates `org.seatgeist.daemon.desktop` with

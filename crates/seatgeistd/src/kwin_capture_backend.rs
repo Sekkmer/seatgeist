@@ -26,6 +26,7 @@ const KWIN_SCREENSHOT_SERVICE: &str = "org.kde.KWin.ScreenShot2";
 const KWIN_SCREENSHOT_PATH: &str = "/org/kde/KWin/ScreenShot2";
 const KWIN_SCREENSHOT_INTERFACE: &str = "org.kde.KWin.ScreenShot2";
 const KWIN_ARGB32_PREMULTIPLIED: u32 = 6;
+const KWIN_RGBA8888_PREMULTIPLIED: u32 = 18;
 const MAX_RAW_CAPTURE_BYTES: u64 = 512 * 1024 * 1024;
 
 #[derive(Debug, Clone, Default)]
@@ -230,7 +231,7 @@ async fn capture_kwin_window(
     let bytes = read_task.await??;
     let metadata = decode_metadata(&results)?;
     verify_window_id(window_id, metadata.window_id.as_deref())?;
-    let rgba = decode_argb32_premultiplied(&bytes, &metadata)?;
+    let rgba = decode_premultiplied_qimage(&bytes, &metadata)?;
     // The pipe payload can be another full native-resolution frame. Release it
     // before resize/PNG encoding so an 8K capture does not retain both source
     // representations for the rest of the request.
@@ -333,16 +334,22 @@ fn verify_window_id(requested: &str, returned: Option<&str>) -> anyhow::Result<(
     Ok(())
 }
 
-fn decode_argb32_premultiplied(
+fn decode_premultiplied_qimage(
     bytes: &[u8],
     metadata: &RawCaptureMetadata,
 ) -> anyhow::Result<RgbaImage> {
-    if metadata.format != KWIN_ARGB32_PREMULTIPLIED {
-        anyhow::bail!(
-            "KWin returned unsupported QImage format {} (expected ARGB32 premultiplied)",
+    // Qt ARGB32 is a native-endian 0xAARRGGBB word; RGBA8888 is byte-ordered
+    // R, G, B, A on every architecture. Both supported formats premultiply RGB.
+    // https://doc.qt.io/qt-6.12/qimage.html#Format-enum
+    let [red, green, blue, alpha_index] = match metadata.format {
+        KWIN_ARGB32_PREMULTIPLIED if cfg!(target_endian = "little") => [2, 1, 0, 3],
+        KWIN_ARGB32_PREMULTIPLIED => [1, 2, 3, 0],
+        KWIN_RGBA8888_PREMULTIPLIED => [0, 1, 2, 3],
+        _ => anyhow::bail!(
+            "KWin returned unsupported QImage format {} (expected ARGB32 or RGBA8888 premultiplied)",
             metadata.format
-        );
-    }
+        ),
+    };
     let row_bytes = metadata
         .width
         .checked_mul(4)
@@ -371,11 +378,11 @@ fn decode_argb32_premultiplied(
         let start = usize::try_from(u64::from(y) * u64::from(metadata.stride))?;
         let end = start + usize::try_from(row_bytes)?;
         for pixel in bytes[start..end].chunks_exact(4) {
-            let alpha = pixel[3];
+            let alpha = pixel[alpha_index];
             rgba.extend_from_slice(&[
-                unpremultiply(pixel[2], alpha),
-                unpremultiply(pixel[1], alpha),
-                unpremultiply(pixel[0], alpha),
+                unpremultiply(pixel[red], alpha),
+                unpremultiply(pixel[green], alpha),
+                unpremultiply(pixel[blue], alpha),
                 alpha,
             ]);
         }
@@ -561,7 +568,7 @@ mod tests {
     }
 
     #[test]
-    fn decodes_little_endian_argb32_premultiplied_with_stride() {
+    fn decodes_native_endian_argb32_premultiplied_with_stride() {
         let metadata = RawCaptureMetadata {
             width: 2,
             height: 1,
@@ -570,17 +577,41 @@ mod tests {
             scale: 1.0,
             window_id: None,
         };
-        let decoded = decode_argb32_premultiplied(
-            &[25, 50, 100, 128, 30, 20, 10, 255, 0, 0, 0, 0],
-            &metadata,
-        )
-        .expect("raw image decodes");
+        let bytes = [0x8064_3219_u32, 0xff0a_141e, 0xdead_beef]
+            .into_iter()
+            .flat_map(u32::to_ne_bytes)
+            .collect::<Vec<_>>();
+        let decoded = decode_premultiplied_qimage(&bytes, &metadata).expect("raw image decodes");
         assert_eq!(decoded.get_pixel(0, 0).0, [199, 100, 50, 128]);
         assert_eq!(decoded.get_pixel(1, 0).0, [10, 20, 30, 255]);
     }
 
     #[test]
-    fn rejects_wrong_format_and_byte_count() {
+    fn decodes_rgba8888_premultiplied_with_padded_rows_and_alpha_edges() {
+        let metadata = RawCaptureMetadata {
+            width: 2,
+            height: 2,
+            stride: 12,
+            format: KWIN_RGBA8888_PREMULTIPLIED,
+            scale: 1.0,
+            window_id: None,
+        };
+        let bytes = [
+            // Two pixels followed by four sentinel padding bytes per row.
+            100, 50, 25, 128, 10, 20, 30, 255, 222, 111, 99, 255,
+            // Transparent black and minimally opaque magenta.
+            0, 0, 0, 0, 1, 0, 1, 1, 111, 222, 99, 255,
+        ];
+        let decoded = decode_premultiplied_qimage(&bytes, &metadata).expect("RGBA image decodes");
+        assert_eq!(decoded.dimensions(), (2, 2));
+        assert_eq!(decoded.get_pixel(0, 0).0, [199, 100, 50, 128]);
+        assert_eq!(decoded.get_pixel(1, 0).0, [10, 20, 30, 255]);
+        assert_eq!(decoded.get_pixel(0, 1).0, [0, 0, 0, 0]);
+        assert_eq!(decoded.get_pixel(1, 1).0, [255, 0, 255, 1]);
+    }
+
+    #[test]
+    fn rejects_unsupported_formats_including_straight_alpha() {
         let mut metadata = RawCaptureMetadata {
             width: 1,
             height: 1,
@@ -589,9 +620,42 @@ mod tests {
             scale: 1.0,
             window_id: None,
         };
-        assert!(decode_argb32_premultiplied(&[0; 4], &metadata).is_err());
-        metadata.format = KWIN_ARGB32_PREMULTIPLIED;
-        assert!(decode_argb32_premultiplied(&[0; 3], &metadata).is_err());
+        for format in [0, 5, 16, 17, 19, u32::MAX] {
+            metadata.format = format;
+            let error = decode_premultiplied_qimage(&[0; 4], &metadata).unwrap_err();
+            assert!(error.to_string().contains("unsupported QImage format"));
+        }
+    }
+
+    #[test]
+    fn both_formats_reject_invalid_stride_byte_count_and_oversized_rows() {
+        for format in [KWIN_ARGB32_PREMULTIPLIED, KWIN_RGBA8888_PREMULTIPLIED] {
+            let mut metadata = RawCaptureMetadata {
+                width: 1,
+                height: 2,
+                stride: 8,
+                format,
+                scale: 1.0,
+                window_id: None,
+            };
+            for byte_count in [0, 8, 12, 15, 17] {
+                let error =
+                    decode_premultiplied_qimage(&vec![0; byte_count], &metadata).unwrap_err();
+                assert!(error.to_string().contains("byte count mismatch"));
+            }
+            metadata.stride = 3;
+            let error = decode_premultiplied_qimage(&[0; 6], &metadata).unwrap_err();
+            assert!(error.to_string().contains("stride is smaller"));
+            metadata.width = u32::MAX;
+            metadata.stride = u32::MAX;
+            let error = decode_premultiplied_qimage(&[], &metadata).unwrap_err();
+            assert!(error.to_string().contains("row size overflow"));
+            metadata.width = 1;
+            metadata.height = u32::MAX;
+            metadata.stride = 4;
+            let error = decode_premultiplied_qimage(&[], &metadata).unwrap_err();
+            assert!(error.to_string().contains("byte count mismatch"));
+        }
     }
 
     #[test]
