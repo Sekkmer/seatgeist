@@ -1,96 +1,64 @@
-# Arch Linux KDE Install
+# Set up Seatgeist on Arch Linux
 
-This is the operator runbook for a local Arch Linux + KDE Plasma 6 + Wayland workstation. It keeps Seatgeist user-scoped by default, separates diagnostics from control, and treats KWin script installation plus uinput access as explicit opt-in steps.
-
-Package references were checked on 2026-07-04 against Arch's official package pages for `plasma-meta`, `plasma-workspace`, `kde-cli-tools`, `spectacle`, `xdg-desktop-portal`, `xdg-desktop-portal-kde`, and `wl-clipboard`.
+Start in a KDE Plasma 6 Wayland session as your normal user. For a first
+install, follow [Packages](#packages), [Build binaries](#build-binaries),
+[User service](#user-service), [KDE bridge](#kde-bridge) and
+[Codex plugin](#codex-plugin). Stop there to try window discovery.
+Capture and input are separate choices.
 
 ## Packages
 
-Install or verify the host packages Seatgeist relies on:
+For a source build on Arch, install the compiler, headers and tools.
 
 ```bash
-sudo pacman -S --needed base-devel cmake rust cargo jq plasma-meta plasma-workspace kde-cli-tools spectacle xdg-desktop-portal xdg-desktop-portal-kde wl-clipboard
+sudo pacman -S --needed base-devel git python clang libpipewire libei libxkbcommon
 ```
 
-If you manage Rust with `rustup`, keep using that toolchain instead of Arch's `rust` and `cargo` packages. Seatgeist currently targets Rust 2024 crates in a Cargo resolver 3 workspace.
+You also need Rust and Cargo 1.96 or newer. Keep your existing toolchain if
+it meets that requirement. If you have no Rust installation, use
+`sudo pacman -S --needed rust`. The plugin checks use Python 3.11 or newer.
 
-The package roles are:
-
-- `plasma-meta` / `plasma-workspace`: KDE Plasma session and KWin.
-- `cmake`: builds the optional version-matched KWin binary plugins.
-- `kde-cli-tools`: `kpackagetool6`, `kwriteconfig6`, and related KDE command tools.
-- `spectacle`: screenshot tile backend and compatibility fallback.
-- `xdg-desktop-portal` / `xdg-desktop-portal-kde`: portal services for current consented full-screen Screenshot capture, capture/control diagnostics, and future RemoteDesktop control backends.
-- `wl-clipboard`: current Wayland clipboard command backend.
-- `jq`: smoke target JSON checks.
-
-Package reference pages:
-
-- `plasma-meta`: <https://archlinux.org/packages/extra/any/plasma-meta/>
-- `plasma-workspace`: <https://archlinux.org/packages/extra/x86_64/plasma-workspace/>
-- `kde-cli-tools`: <https://archlinux.org/packages/extra/x86_64/kde-cli-tools/>
-- `spectacle`: <https://archlinux.org/packages/extra/x86_64/spectacle/>
-- `xdg-desktop-portal`: <https://archlinux.org/packages/extra/x86_64/xdg-desktop-portal/>
-- `xdg-desktop-portal-kde`: <https://archlinux.org/packages/extra/x86_64/xdg-desktop-portal-kde/>
-- `wl-clipboard`: <https://archlinux.org/packages/extra/x86_64/wl-clipboard/>
-
-## Build Binaries
-
-From the repository root:
+For the desktop steps, check that the KDE packaging, configuration and D-Bus
+tools are installed. Plasma may have installed most of them already.
 
 ```bash
-cargo build --workspace
+sudo pacman -S --needed kpackage kconfig qt6-tools
 ```
 
-For a user-service install matching `systemd/seatgeistd.service`, expose the
-release binaries under `~/.local/bin`. Development checkouts can use symlinks
-so rebuilding `target/release` updates the CLI, MCP server, and next daemon
-restart together:
+Optional packages depend on the features you choose.
+
+- **Native KWin plugins** need CMake and matching KWin development files.
+- **KWin screenshot authorization** uses `kbuildsycoca6` from `kservice`.
+- **Portal features** use `xdg-desktop-portal` and `xdg-desktop-portal-kde`.
+- **Screenshot tiles and clipboard commands** use `spectacle` and `wl-clipboard` respectively.
+
+## Build binaries
+
+Run these commands from the repository root for a **first install**. The
+service expects the daemon in `~/.local/bin`. For an existing installation,
+see [Safe daemon update](#safe-daemon-update) before replacing any files.
 
 ```bash
-cargo build --workspace --release
-mkdir -p ~/.local/bin
-ln -sfn "$PWD/target/release/seatgeistd" ~/.local/bin/seatgeistd
-ln -sfn "$PWD/target/release/seatgeist-cli" ~/.local/bin/seatgeist-cli
-ln -sfn "$PWD/target/release/seatgeist-mcp" ~/.local/bin/seatgeist-mcp
+make setup-check
+cargo build --workspace --release --locked
+install -d "$HOME/.local/bin"
+install -m 755 target/release/seatgeistd target/release/seatgeist-cli target/release/seatgeist-mcp "$HOME/.local/bin/"
+export PATH="$HOME/.local/bin:$PATH"
+seatgeist-cli --version
 ```
 
-For a fixed release installation, copy the three release binaries into the
-same directory instead of linking them to a development checkout.
-
-Verify the user session can find them:
-
-```bash
-command -v seatgeistd
-command -v seatgeist-cli
-command -v seatgeist-mcp
-```
+Keep `~/.local/bin` on the PATH of the process that starts Codex. The export
+above lasts for the current shell only. If you set a custom Cargo target
+directory, use its `release` directory in the install command.
 
 ## Config
 
-Create a conservative config first:
+You can skip configuration for window discovery. The built-in defaults allow
+observation, require approval for control and deny secret fields. To customize
+them, review the [configuration guide](config.md) and edit
+`~/.config/seatgeist/config.toml` before starting the service.
 
-```bash
-mkdir -p ~/.config/seatgeist
-cat > ~/.config/seatgeist/config.toml <<'EOF'
-[policy]
-default_observe = "allow"
-default_control = "prompt"
-destructive_actions = "prompt"
-secret_fields = "deny"
-default_clipboard_read = "prompt"
-default_clipboard_write = "allow"
-full_resolution_screenshot = "prompt"
-
-[safety]
-require_focus_guard = true
-pause_on_human_input = false
-EOF
-```
-
-See `docs/config.md` for approval-file grants, app allow/deny lists, redaction regions, and local override flags.
-
-## User Service
+## User service
 
 Install and start the socket-activated user service:
 
@@ -201,7 +169,7 @@ seatgeist-cli panic-stop status
 seatgeist-cli panic-stop disable
 ```
 
-## KDE Bridge
+## KDE bridge
 
 The KWin bridge is an explicit KDE configuration mutation. Install it only from the target KDE session:
 
@@ -238,7 +206,7 @@ one, even with no active captures. Removing published `wl_seat` globals caused
 fatal `wl_fixes` protocol errors in connected clients on KWin 6.7.4. Use a
 normal logout/login after saving work to activate native agent-seat updates.
 Once the v2 seat host is loaded, compatible Rust action-planner changes use
-`make deploy-seatgeistd-user` without logout: native seats/client bindings stay
+`make deploy-user-daemon` without logout: native seats/client bindings stay
 alive, while retained capture sessions must be closed and reopened around the
 guarded daemon restart. Independent MCP clients must each release their own
 sessions; the deployment helper checks global session activity. If the
@@ -326,24 +294,43 @@ seatgeist-cli input status
 
 All keyboard and pointer actions still flow through daemon policy, panic-stop, active-window guards when supplied, and the journal.
 
-## Codex Plugin
+## Codex plugin
 
-Validate the plugin bundle:
+Follow the [local plugin instructions](plugin.md#local-marketplace-install)
+from this checkout with the same user and PATH that will launch Codex.
+Run `make check-local-codex-install` and open a fresh Codex session.
+Ask it to list application names without reading window contents or sending
+input. Review the Stop audit hook through Codex before trusting it.
+
+## Exact window capture
+
+Skip this section for a standalone Codex install. Retained capture currently
+requires an approved MCP executable **and** a supervised Codex process.
+The daemon checks the live AOF service, parent process and runtime cgroup.
+Installing the plugin alone cannot satisfy that check.
+
+If you operate that environment, inspect the existing permission first.
+The following commands check the grant, authorize the installed daemon for
+KWin's restricted screenshot interface and report available backends.
 
 ```bash
-make validate-plugin
-make check-local-codex-install
+python3 scripts/local-capture-permission.py status
+scripts/install-kwin-screenshot-authorization.py
+seatgeist-cli capture-backends
 ```
 
-Install or load the repository `plugin/` directory through the Codex plugin workflow for the local Codex version. The plugin expects `seatgeist-mcp` on `PATH` and uses the daemon socket from `SEATGEIST_SOCKET` or the built-in default.
-
-`make check-local-codex-install` verifies the real local Codex config after install or checkout renames. It checks that the `seatgeist-local` marketplace source points at this checkout, the installed plugin cache validates, and the `seatgeist-*` launchers resolve without stale old-checkout symlinks.
-
-After Codex sees the plugin, review plugin hooks through Codex's normal hook trust flow before expecting the bundled Stop audit hook to run.
+KWin authorization and client permission are separate. See
+[local capture permissions](mcp-tools.md#revocable-local-capture-permission)
+before granting access. The enable command replaces the grant and changes
+its generation. Do not copy a display ID from an example or overwrite an
+existing managed grant. A backend listed as available does not prove that a
+particular client can capture a window.
 
 ## Approval Flow
 
-Prefer method-scoped, short-lived approval grants:
+The daemon must be configured to read the [approval file](config.md) before
+the following grants have any effect. Choose only the method you need.
+Each example grants access for one minute.
 
 ```bash
 seatgeist-cli approve --safety-class control-semantic --method focus_window --ttl-ms 60000

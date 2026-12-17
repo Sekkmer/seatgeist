@@ -1,188 +1,92 @@
 # Seatgeist
 
-Seatgeist lets Codex look at and use applications in a local KDE Plasma 6
-Wayland session. It provides screenshots, window information, clipboard and
-accessibility tools, plus several ways to send keyboard and pointer input.
+[![Checks](https://github.com/Sekkmer/seatgeist/actions/workflows/checks.yml/badge.svg?branch=master)](https://github.com/Sekkmer/seatgeist/actions/workflows/checks.yml)
 
-This is an experimental KDE project and development checkout, not a
-plug-and-play desktop package. You can use it locally, but expect to build the
-Rust binaries, run a user service, and install the KDE integrations needed for
-the features you want.
+Seatgeist lets Codex work with apps on your **KDE Plasma 6 Wayland** desktop.
+It can list windows, read the controls an app exposes through accessibility,
+and, with permission, interact with a specific window.
 
-## What is included
+Once connected, try asking Codex for a read-only check.
 
-- `seatgeistd`: the user-session daemon.
-- `seatgeist-cli`: local setup, status, and troubleshooting commands.
-- `seatgeist-mcp`: the MCP server used by Codex.
-- `plugin/`: the Codex plugin, skills, and MCP configuration.
-- `kwin/seatgeist-bridge`: a KWin script for window state and basic window
-  actions.
-- `kwin/seatgeist-activity`: a KWin binary plugin that distinguishes physical
-  activity from Seatgeist activity.
-- `kwin/seatgeist-agent-seat`: an experimental bounded pool of per-agent
-  Wayland seats that can work in native Wayland windows while you use another.
+> Use Seatgeist to find my text editor. Tell me which tabs you can see.
+> Leave the keyboard, mouse and clipboard alone.
 
-Actions still pass through the daemon's policy checks and are recorded in its
-compact journal. The defaults are deliberately cautious, but this is useful
-local tooling rather than a security boundary for running untrusted agents.
+With the optional KWin plugins, an agent can use its own keyboard and
+pointer in a compatible Wayland window while you keep typing in another.
 
-## KDE pieces
+**Experimental, built from source.** Arch Linux is the main development
+environment. A standard Codex install can read window information and
+accessibility data. Repeated screenshots of a specific window and independent
+input require a client managed by the AOF agent supervisor.
+[How capture permissions work](docs/mcp-tools.md#revocable-local-capture-permission)
 
-The integrations are separate so you can install only the parts you need:
+## Try it before you install
 
-| Piece | What it is for | When you need it |
+You’ll need Linux, Git, Make, Rust 1.96 or newer and the
+[build dependencies](docs/arch-kde-install.md#packages).
+
+```bash
+git clone https://github.com/Sekkmer/seatgeist.git
+cd seatgeist
+make setup-check
+make smoke
+```
+
+`make setup-check` checks your tools and libraries. Missing desktop extras
+are fine for this test. `make smoke` builds the daemon
+and CLI, starts a temporary service on a private socket, prints diagnostics
+and stops it. Look for `"type": "health"` and `"status": "ok"`. The KWin
+bridge is off during this test, so some desktop features will show as
+unavailable. The test sends no input and installs no services.
+
+## Connect your desktop
+
+Follow the [Arch Linux setup guide](docs/arch-kde-install.md) in your
+Plasma session. Start with the first two steps. Add the rest as needed.
+
+| I want to… | What to set up | How to check it |
 | --- | --- | --- |
-| KWin script bridge | Window list, active-window updates, move, resize, and launch coordination | Baseline for the intended KDE experience |
-| KWin screenshot authorization | Lets the user daemon use KWin's exact-window screenshot interface | Needed for direct capture of covered or background windows |
-| Codex plugin | Seatgeist MCP tools and desktop-use skills inside Codex | When using Seatgeist from Codex |
-| Activity plugin | Trusted physical activity reporting, including target-local user preemption | When using pause-on-human-input, cooperative focus handling, or parallel agent seats |
-| Agent-seat plugin | Per-agent input routed to exclusively leased native Wayland windows without taking your normal focus | Optional and experimental |
-| KDE portal services | Screenshots and portal/libei input sessions | Used by the portal backends |
-| uinput setup | Virtual keyboard and pointer fallback | Optional; requires local system setup |
+| Start Seatgeist on demand | [User service and socket](docs/arch-kde-install.md#user-service) | `seatgeist-cli doctor` |
+| List windows and inspect accessible controls | [KWin script bridge](docs/arch-kde-install.md#kde-bridge) | `seatgeist-cli windows` |
+| Ask Codex to use Seatgeist | [Local Codex plugin](docs/plugin.md#local-marketplace-install) | `make check-local-codex-install` |
+| Inspect an exact window, even when covered | [KWin screenshot access and an approved client](docs/arch-kde-install.md#exact-window-capture) | `seatgeist-cli capture-backends` |
+| Use a separate pointer and keyboard | [Activity and agent-seat plugins](docs/agent-seat.md#build-and-install) | `seatgeist-cli input status` |
 
-The two KWin binary plugins are built against the installed KWin version.
-Rebuild them after KWin upgrades. Installing them does not restart the
-compositor; load them at the next normal Plasma login.
+Only install the native plugins if you need them. They depend on the exact
+KWin version and need rebuilding after KWin upgrades. After
+`make install-kwin-agent-seat-user`, save your work and log out and back in
+normally. Never unload the running seat plugin or restart KWin in place.
+Independent input requires native Wayland and an app that supports multiple
+seats. XWayland windows cannot use this feature.
 
-The agent-seat path currently targets native Wayland windows. It is not an
-XWayland input backend, and applications vary in how well they handle a second
-Wayland seat.
+## What can an agent do?
 
-## Try it from a checkout
+The daemon runs as your desktop user. It checks each action against your
+[policy](docs/config.md) and records it in a local journal. By default,
+control requires approval and secret fields are denied. A `prompt` decision
+blocks the action until a matching grant exists. No approval dialog pops up.
 
-The current setup guide is written for Arch Linux with Plasma 6 Wayland:
+Window titles, accessible text and screenshots can contain private information.
+Only connect clients you trust. Review the [safety guide](docs/safety.md)
+and [emergency stop](docs/arch-kde-install.md#panic-stop-shortcut) before
+enabling input.
 
-```bash
-sudo pacman -S --needed base-devel cmake rust cargo jq plasma-meta plasma-workspace \
-  kde-cli-tools spectacle xdg-desktop-portal xdg-desktop-portal-kde wl-clipboard
+## Something missing?
 
-cargo build --workspace --release
-mkdir -p ~/.local/bin
-ln -sfn "$PWD/target/release/seatgeistd" ~/.local/bin/seatgeistd
-ln -sfn "$PWD/target/release/seatgeist-cli" ~/.local/bin/seatgeist-cli
-ln -sfn "$PWD/target/release/seatgeist-mcp" ~/.local/bin/seatgeist-mcp
-```
+- **No windows?** Run `seatgeist-cli kwin-bridge-status` from your Plasma session.
+- **No Codex tools?** Check that `seatgeist-mcp --version` works in the shell
+  that launches Codex, then start a fresh session.
+- **A request failed?** Run `seatgeist-cli readiness` and
+  `seatgeist-cli journal tail --limit 10`. Check the reason before retrying.
+  An app can receive input even if confirmation times out.
 
-Install the socket-activated user service and the baseline KWin bridge:
+## Contributing
 
-```bash
-mkdir -p ~/.config/systemd/user
-cp systemd/seatgeistd.service systemd/seatgeistd.socket ~/.config/systemd/user/
-systemctl --user daemon-reload
-systemctl --user enable --now seatgeistd.socket
+Run `cargo fmt --all`, `cargo test --workspace --locked` and
+`cargo check --workspace --locked`. The broader `make verify` target also
+needs KDE development tools and runs desktop diagnostics.
 
-make install-kwin-script
-scripts/install-kwin-screenshot-authorization.py
-seatgeist-cli doctor
-seatgeist-cli kwin-bridge-status
-```
+[Architecture](docs/architecture.md) · [MCP tools](docs/mcp-tools.md) ·
+[Supported environments and limits](docs/unsupported-paths.md)
 
-The socket starts with the graphical session, after Plasma has imported its
-Wayland, display, and KDE variables into the user service manager. The daemon
-adopts the systemd-owned Unix listener, so activation does not race a second
-bind. Its async runtime is limited to four workers and the shipped glibc unit
-caps allocator arenas to avoid retaining one large image arena per CPU.
-
-If an older checkout enabled `seatgeistd.service` directly, migrate it after
-copying the current units:
-
-```bash
-systemctl --user disable --now seatgeistd.service
-systemctl --user enable --now seatgeistd.socket
-seatgeist-cli doctor
-```
-
-Install the local Codex plugin:
-
-```bash
-codex plugin marketplace add .
-make refresh-local-codex-plugin
-```
-
-Start a new Codex session after installing or refreshing the plugin.
-
-For physical-activity tracking:
-
-```bash
-make install-kwin-activity-user
-```
-
-For the experimental independent input lane:
-
-```bash
-make install-kwin-agent-seat-user
-```
-
-Then select it in `~/.config/seatgeist/config.toml`:
-
-```toml
-[backends]
-input = "kwin_agent_seat"
-```
-
-Log out and back in normally after installing either KWin binary plugin. Do
-not restart `plasma-kwin_wayland.service` in place: on a normal DRM-backed
-Plasma session it may be unable to reacquire the display and SDDM will need to
-create a new login session.
-
-The complete walkthrough, including configuration, daemon deployment, portal
-diagnostics, optional uinput, and rollback commands, is in the
-[Arch KDE install guide](docs/arch-kde-install.md).
-
-## Current rough edges
-
-- KDE Plasma 6 Wayland is the environment being developed and tested.
-- There is no polished distro package or one-command installer yet.
-- KWin private binary interfaces can change between Plasma updates.
-- Native Wayland, XWayland, accessibility, and portal paths do not all offer
-  the same features.
-- The agent-seat work is still experimental, especially with applications that
-  do not expect multiple seats.
-- Some GUI checks require an active desktop session and deliberate operator
-  interaction.
-
-If something does not work, these commands usually show which piece is
-missing:
-
-```bash
-seatgeist-cli doctor
-seatgeist-cli readiness
-seatgeist-cli kwin-bridge-status
-seatgeist-cli capture-backends
-seatgeist-cli input status
-seatgeist-cli journal tail --limit 20
-```
-
-## Development
-
-Run the normal workspace checks with:
-
-```bash
-cargo fmt --all
-cargo test --workspace
-cargo check --workspace
-```
-
-The larger repository validation is:
-
-```bash
-make verify
-```
-
-`make verify` does not install KDE assets or send live desktop input. Live GUI
-evaluations and install targets are separate.
-
-Useful longer references:
-
-- [Architecture](docs/architecture.md)
-- [Configuration](docs/config.md)
-- [Backends](docs/backends.md)
-- [Agent seat](docs/agent-seat.md)
-- [Human-input activity](docs/human-input-activity.md)
-- [Codex plugin](docs/plugin.md)
-
-## License
-
-Seatgeist is available under the Apache License 2.0 or the MIT License, at your
-option. See [LICENSE-APACHE](LICENSE-APACHE) and
-[LICENSE-MIT](LICENSE-MIT).
+Licensed under [MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE), at your option.

@@ -11,44 +11,30 @@ The repository ships a local Codex plugin bundle under `plugin/`.
 - `plugin/hooks/hooks.json`: Codex `Stop` hook config for writing a compact local audit summary.
 - `plugin/hooks/seatgeist_audit_summary.py`: fail-open audit hook that writes `target/seatgeist-hook-audit/latest.json` with git status, recent Seatgeist journal metadata, failure counts, unguarded-control counts, method/safety-class/client tool counts with process/pid fallback, compact active-window context, and opt-in artifact metadata when present.
 
-## Preconditions
+## Local marketplace install
 
-Build and install or otherwise expose these binaries on `PATH` for the Codex process:
-
-```bash
-cargo build --workspace
-```
-
-Start `seatgeistd` through the user service or a private socket before using MCP tools. The MCP server uses the default daemon socket when `SEATGEIST_SOCKET` is unset.
-
-For development, a direct plugin source install should point at the repository's `plugin/` directory. The plugin expects `seatgeist-mcp` to be on `PATH` for the Codex process.
-
-For the full Arch Linux + KDE Plasma setup path, including packages, user service, KWin bridge, safe diagnostics, optional uinput, and plugin validation, see `docs/arch-kde-install.md`.
-
-## Local Marketplace Install
-
-The repository includes `.agents/plugins/marketplace.json`, which exposes the local `plugin/` bundle as the `seatgeist` plugin for Codex.
-
-Make sure the MCP binary resolves for the Codex process before using the plugin:
+First [install the binaries](arch-kde-install.md#build-binaries), start the
+[user socket](arch-kde-install.md#user-service) and check that
+`seatgeist-cli doctor` reports `ok`. Run the following in the repository
+root, from the shell you use to launch Codex. Keep the checkout in place
+because the marketplace points to it.
 
 ```bash
-cargo build --release -p seatgeist-mcp -p seatgeist-cli -p seatgeistd
-ln -sfn "$PWD/target/release/seatgeist-mcp" "$HOME/.local/bin/seatgeist-mcp"
-ln -sfn "$PWD/target/release/seatgeist-cli" "$HOME/.local/bin/seatgeist-cli"
-ln -sfn "$PWD/target/release/seatgeistd" "$HOME/.local/bin/seatgeistd"
 seatgeist-mcp --version
-```
-
-Register the checkout as a local marketplace and install the plugin:
-
-```bash
 codex plugin marketplace add .
 codex plugin list --marketplace seatgeist-local --available
-make refresh-local-codex-plugin
-codex plugin list --marketplace seatgeist-local
+codex plugin add seatgeist@seatgeist-local --json
+make check-local-codex-install
 ```
 
-Restart Codex or start a new thread after installing. The plugin should make the four Seatgeist skills available and load `seatgeist-mcp --stdio --tool-profile core` as the bundled MCP server when the binary is on `PATH`. Run an explicit standalone MCP process with `--tool-profile expert` only for diagnostics or compatibility tools outside the normal agent workflow.
+Look for `local-codex-install: ok`. Start a new Codex session. The plugin
+starts `seatgeist-mcp --stdio --tool-profile core` using Codex's PATH.
+The server uses the default daemon socket unless `SEATGEIST_SOCKET` is set.
+Window discovery works without a retained capture grant. Review
+[the additional requirements for capture](arch-kde-install.md#exact-window-capture)
+before trying to open a window session.
+
+## Isolated installation test
 
 For a repeatable noninteractive install smoke that does not mutate your real Codex config, run:
 
@@ -72,12 +58,14 @@ make check-local-codex-install
 
 This reads `$CODEX_HOME` or `~/.codex`, verifies that the `seatgeist-local` marketplace source points at the current checkout, validates and hashes the installed plugin cache against the complete source plugin tree, and checks that `seatgeist-mcp`, `seatgeist-cli`, and `seatgeistd` resolve and are not stale links to an old checkout path.
 
+### For maintainers refreshing an edited plugin
+
 Development reinstalls use the version currently declared in
 `plugin/.codex-plugin/plugin.json`, including a Codex cachebuster suffix. The
 installed-cache check follows that version instead of assuming `0.1.0`, and the
 Stop hook resolves any cachebuster directory rather than embedding one version.
 `make refresh-local-codex-plugin` uses the Codex plugin-creator cachebuster
-helper, runs `codex plugin add seatgeist@seatgeist-local --json`, and requires
+helper (an optional maintainer tool, unnecessary for first install), runs `codex plugin add seatgeist@seatgeist-local --json`, and requires
 the strict tree hash to match. Start a new Codex thread afterward so the updated
 skills and MCP contract are loaded.
 

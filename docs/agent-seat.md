@@ -25,8 +25,8 @@ entire batch before input: supported opcodes, bounded counts, balanced
 key/button transitions, surface-local coordinates, and the original deadline.
 There is no remotely loaded native code or live plugin unload.
 
-Ordinary planner fixes now use `make deploy-seatgeistd-user`, after clients
-close their retained sessions. This replaces/restarts only the daemon. On
+Ordinary planner fixes now use `make deploy-user-daemon`, after clients
+close their retained sessions. This refreshes KWin screenshot authorization and restarts only the daemon. On
 daemon owner loss/replacement, the host cancels old queued work and clears
 agent focus, but preserves every `wl_seat` global and client binding. The new
 daemon's sessions get fresh lane IDs backed by the existing idle seats; clients
@@ -40,16 +40,19 @@ an older daemon rejects registration rather than guessing a wire format.
 
 ## Build and install
 
-The plugin ABI is tied to the installed KWin version. Rebuild it after every
-KWin update:
+First check the [managed capture requirements](arch-kde-install.md#exact-window-capture).
+The agent seat needs a retained session. The activity plugin reports physical
+input so the daemon can pause when you interact with the target. Build both
+against the installed KWin version and rebuild after each KWin update.
 
 ```bash
-make check-kwin-agent-seat-plugin
+make install-kwin-activity-user
 make install-kwin-agent-seat-user
 ```
 
-The user installer does not restart the active compositor. Restart the normal
-Plasma session, then explicitly select the backend:
+The user installer does not restart the active compositor. Before your next
+normal logout and login, select the backend in
+`~/.config/seatgeist/config.toml`. Edit the existing section if present.
 
 ```toml
 [backends]

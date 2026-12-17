@@ -377,11 +377,13 @@ mod tests {
         IntentSafety {
             policy: seatgeist_policy::PolicyEngine::new(config),
             approvals: ApprovalStore::new(None),
-            panic: PanicStopState::new(std::env::temp_dir().join(format!(
-                "seatgeist-intent-panic-{}-{}",
-                std::process::id(),
-                uuid::Uuid::new_v4()
-            ))),
+            // Enabling panic stop makes its parent private. Never pass the
+            // shared temporary directory as that parent, even in a sandbox.
+            panic: PanicStopState::new(
+                std::env::temp_dir()
+                    .join(format!("seatgeist-intent-{}", uuid::Uuid::new_v4()))
+                    .join("panic-stop"),
+            ),
         }
     }
     fn cli(peer: &Held) -> JournalClientContext {
@@ -457,9 +459,17 @@ mod tests {
             )
             .unwrap();
         assert!(store.validate(&status.launch_id, child.0.id(), "app", "w"));
-        auth.panic.set_enabled(true).unwrap();
+        let path = auth.panic.status().path;
+        let parent = path.parent().expect("panic-stop directory");
+        assert_ne!(parent, std::env::temp_dir());
+        auth.panic
+            .set_enabled(true)
+            .expect("enable private panic stop");
         assert!(!store.validate(&status.launch_id, child.0.id(), "app", "w"));
-        auth.panic.set_enabled(false).unwrap();
+        auth.panic
+            .set_enabled(false)
+            .expect("clear private panic stop");
+        std::fs::remove_dir(parent).expect("remove empty panic-stop directory");
         store
             .0
             .lock()

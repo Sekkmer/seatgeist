@@ -25,6 +25,9 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install --yes \
+            build-essential \
+            libclang-dev \
+            pkg-config \
             libei-dev \
             libpipewire-0.3-dev \
             libxkbcommon-dev
@@ -34,14 +37,17 @@ jobs:
           rustup toolchain install 1.96 --profile minimal --component rustfmt
           rustup override set 1.96
 
+      - name: Check build prerequisites
+        run: make setup-check
+
       - name: Check formatting
         run: cargo fmt --all -- --check
 
       - name: Test workspace
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
 
       - name: Check workspace
-        run: cargo check --workspace
+        run: cargo check --workspace --locked
 
       - name: Validate public assets
         run: |
