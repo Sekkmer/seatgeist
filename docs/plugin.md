@@ -22,7 +22,6 @@ because the marketplace points to it.
 ```bash
 seatgeist-mcp --version
 codex plugin marketplace add .
-codex plugin list --marketplace seatgeist-local --available
 codex plugin add seatgeist@seatgeist-local --json
 make check-local-codex-install
 ```
