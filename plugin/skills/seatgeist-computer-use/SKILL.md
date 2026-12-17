@@ -43,9 +43,10 @@ pinned session, use `window_session` with `operation=renew` and the same
 instead of binding a replacement. Close the session when
 finished. If status reports `active=false`, discard the session id immediately.
 Retained capture requires the operator's revocable local-capture permission.
-It authenticates the actual MCP process and its live AOF-managed Codex
-parent. An enrolled remote worker can use exact windows only. If permission
-is missing or revoked, stop without switching identities, portals or backends.
+The daemon checks the live MCP process against the approved executable.
+Managed grants also check the supervisor. Enrolled remote workers can use
+exact windows only. If permission is missing or revoked, stop without
+switching identities, grants, portals or backends.
 For a requested display, use expert `seatgeist.capture_open` with
 `source=monitor` and an exact `requested_source_id` from `list_monitors` that
 the operator has approved. This uses direct KWin capture with no picker and

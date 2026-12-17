@@ -51,6 +51,7 @@ jobs:
 
       - name: Validate public assets
         run: |
+          scripts/test-local-capture-permission.py
           scripts/validate-plugin.py plugin
           scripts/validate-install-assets.py
           scripts/validate-release.py

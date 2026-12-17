@@ -30,6 +30,13 @@ impl SupervisorUnit {
     }
 }
 
+// A v1 grant must never become a local grant if the supervisor is missing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+enum Client {
+    #[serde(rename = "local-mcp")]
+    LocalMcp,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Permission {
@@ -39,7 +46,20 @@ pub(crate) struct Permission {
     pub mcp_sha256: Vec<String>,
     pub exact_windows: bool,
     pub display_ids: Vec<String>,
-    supervisor_unit: SupervisorUnit,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    client: Option<Client>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    supervisor_unit: Option<SupervisorUnit>,
+}
+
+impl Permission {
+    fn required_supervisor(&self) -> Result<Option<SupervisorUnit>> {
+        match (self.version, self.client, self.supervisor_unit) {
+            (2, Some(Client::LocalMcp), None) => Ok(None),
+            (1, None, Some(unit)) => Ok(Some(unit)),
+            _ => bail!("invalid local capture client or permission version"),
+        }
+    }
 }
 
 pub(crate) fn permission_path() -> PathBuf {
@@ -59,8 +79,12 @@ fn load_permission_from(path: &std::path::Path) -> Result<Permission> {
     if !metadata.is_file() || metadata.uid() != uid || metadata.mode() & 0o077 != 0 {
         bail!("local capture permission must be an owner-only regular file");
     }
+    if metadata.len() > 65536 {
+        bail!("local capture permission is too large");
+    }
     let permission: Permission = serde_json::from_reader(std::io::Read::take(file, 65537))?;
-    if permission.version != 1 || permission.generation.is_empty() || !permission.enabled {
+    permission.required_supervisor()?;
+    if permission.generation.trim().is_empty() || !permission.enabled {
         bail!("local capture permission is disabled or revoked");
     }
     Ok(permission)
@@ -70,10 +94,11 @@ fn require_target_permission(permission: &Permission, target: &Target) -> Result
     if !permission.enabled {
         bail!("local capture permission is revoked");
     }
+    let supervisor = permission.required_supervisor()?;
     match target {
         Target::Window(_) if permission.exact_windows => Ok(()),
         Target::Display(monitor)
-            if permission.supervisor_unit == SupervisorUnit::Desktop
+            if supervisor != Some(SupervisorUnit::EnrolledRemote)
                 && permission.display_ids.contains(&monitor.id) =>
         {
             Ok(())
@@ -209,42 +234,50 @@ async fn authenticate(permission: &Permission, pid: u32) -> Result<(ProcessIdent
         if !permission.mcp_sha256.contains(&digest) {
             bail!("local capture peer executable is not an approved Seatgeist MCP binary");
         }
-        let parent = process_identity(before.parent)?;
-        // Codex/AOF deliberately disallow reading /proc/PID/exe. Authenticate
-        // its direct-parent relationship using systemd's live MainPID. No
-        // operator/control API request or caller-supplied agent name is needed.
-        let bus = zbus::Connection::session().await?;
-        let manager = zbus::Proxy::new(
-            &bus,
-            "org.freedesktop.systemd1",
-            "/org/freedesktop/systemd1",
-            "org.freedesktop.systemd1.Manager",
-        )
-        .await?;
-        let unit = permission.supervisor_unit;
-        let path: zbus::zvariant::OwnedObjectPath =
-            manager.call("GetUnit", &(unit.name(),)).await?;
-        let service = zbus::Proxy::new(
-            &bus,
-            "org.freedesktop.systemd1",
-            path.as_str(),
-            "org.freedesktop.systemd1.Service",
-        )
-        .await?;
-        let main_pid: u32 = service.get_property("MainPID").await?;
-        let supervisor = process_identity(main_pid)?;
-        let parent_name = fs::read_to_string(format!("/proc/{}/comm", parent.pid))?;
-        let agent = correlate_agent(&before, &parent, &supervisor, &parent_name, unit)?;
-        if process_identity(pid)? != before
-            || process_identity(parent.pid)? != parent
-            || process_identity(main_pid)? != supervisor
-        {
+        let agent = match permission.required_supervisor()? {
+            Some(unit) => authenticate_managed(&before, unit).await?,
+            None => format!("local-mcp-{}-{}", before.pid, before.start_ticks),
+        };
+        if process_identity(pid)? != before {
             bail!("local capture process identity changed during authentication");
         }
         Ok((before, agent))
     })
     .await
     .context("local capture caller authentication timed out")?
+}
+
+// Compatibility for existing managed grants only. Standalone permission
+// never consults a service manager, parent name or agent roster.
+async fn authenticate_managed(before: &ProcessIdentity, unit: SupervisorUnit) -> Result<String> {
+    let parent = process_identity(before.parent)?;
+    // Codex/AOF deliberately disallow reading /proc/PID/exe. Authenticate
+    // its direct-parent relationship using systemd's live MainPID. No
+    // operator/control API request or caller-supplied agent name is needed.
+    let bus = zbus::Connection::session().await?;
+    let manager = zbus::Proxy::new(
+        &bus,
+        "org.freedesktop.systemd1",
+        "/org/freedesktop/systemd1",
+        "org.freedesktop.systemd1.Manager",
+    )
+    .await?;
+    let path: zbus::zvariant::OwnedObjectPath = manager.call("GetUnit", &(unit.name(),)).await?;
+    let service = zbus::Proxy::new(
+        &bus,
+        "org.freedesktop.systemd1",
+        path.as_str(),
+        "org.freedesktop.systemd1.Service",
+    )
+    .await?;
+    let main_pid: u32 = service.get_property("MainPID").await?;
+    let supervisor = process_identity(main_pid)?;
+    let parent_name = fs::read_to_string(format!("/proc/{}/comm", parent.pid))?;
+    let agent = correlate_agent(before, &parent, &supervisor, &parent_name, unit)?;
+    if process_identity(parent.pid)? != parent || process_identity(main_pid)? != supervisor {
+        bail!("local capture process identity changed during authentication");
+    }
+    Ok(agent)
 }
 
 #[derive(Debug, Clone)]
@@ -304,7 +337,9 @@ impl AuthorizedBackend {
 
     async fn check(&self) -> Result<()> {
         let current = load_permission()?;
-        if current.generation != self.permission.generation {
+        if current.generation != self.permission.generation
+            || current.required_supervisor()? != self.permission.required_supervisor()?
+        {
             bail!("local capture permission changed; reopen the explicitly authorized target");
         }
         require_target_permission(&current, &self.target)?;
@@ -481,7 +516,8 @@ mod tests {
             mcp_sha256: vec![],
             exact_windows: true,
             display_ids: vec!["DP-1".into()],
-            supervisor_unit: SupervisorUnit::Desktop,
+            client: None,
+            supervisor_unit: Some(SupervisorUnit::Desktop),
         }
     }
 
@@ -509,6 +545,53 @@ mod tests {
             logical_origin_y: 0,
             transform: None,
         }
+    }
+
+    #[test]
+    fn permission_requires_an_explicit_unambiguous_client() {
+        let mut grant = permission();
+        grant.supervisor_unit = None;
+        assert!(grant.required_supervisor().is_err());
+        grant.client = Some(Client::LocalMcp);
+        assert!(grant.required_supervisor().is_err());
+        grant.version = 2;
+        assert!(require_target_permission(&grant, &Target::Window(window())).is_ok());
+        assert!(require_target_permission(&grant, &Target::Display(monitor("DP-1"))).is_ok());
+        assert!(require_target_permission(&grant, &Target::Display(monitor("DP-2"))).is_err());
+        grant.supervisor_unit = Some(SupervisorUnit::EnrolledRemote);
+        assert!(grant.required_supervisor().is_err());
+        grant.supervisor_unit = None;
+        grant.client = None;
+        assert!(grant.required_supervisor().is_err());
+    }
+
+    #[tokio::test]
+    async fn local_client_authenticates_the_pinned_executable_without_a_supervisor() -> Result<()> {
+        use std::process::{Command, Stdio};
+        // A small live process with an ordinary parent. Keep this synthetic
+        // grant in memory only, and never connect to the desktop.
+        let mut child = Command::new("/usr/bin/cat").stdin(Stdio::piped()).spawn()?;
+        let mut grant = permission();
+        grant.version = 2;
+        grant.client = Some(Client::LocalMcp);
+        grant.supervisor_unit = None;
+        grant.mcp_sha256.push("0".repeat(64));
+        let denied = authenticate(&grant, child.id()).await;
+        grant.mcp_sha256 = vec![crate::sha256_file(std::path::Path::new("/usr/bin/cat"))?];
+        let allowed = authenticate(&grant, child.id()).await;
+        // wait() also closes the child's stdin, allowing cat to exit.
+        assert!(child.wait()?.success());
+        assert!(
+            denied
+                .expect_err("an unapproved peer must be denied")
+                .to_string()
+                .contains("not an approved")
+        );
+        let (peer, _) = allowed?;
+        assert_eq!(peer.pid, child.id());
+        assert_eq!(peer.parent, std::process::id());
+        assert!(authenticate(&grant, peer.pid).await.is_err());
+        Ok(())
     }
 
     #[test]
@@ -735,7 +818,7 @@ mod tests {
         json["supervisor_unit"] = "aof-remote.service".into();
         let mut remote: Permission =
             serde_json::from_value(json.clone()).expect("valid test grant and process fixture");
-        assert_eq!(remote.supervisor_unit, SupervisorUnit::EnrolledRemote);
+        assert_eq!(remote.supervisor_unit, Some(SupervisorUnit::EnrolledRemote));
         assert!(require_target_permission(&remote, &Target::Window(window())).is_ok());
         assert!(require_target_permission(&remote, &Target::Display(monitor("DP-1"))).is_err());
         remote.exact_windows = false;

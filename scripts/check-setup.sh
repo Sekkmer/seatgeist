@@ -51,5 +51,5 @@ done
 if ! command -v seatgeist-mcp >/dev/null; then
     echo "  After installation, check that Codex can find seatgeist-mcp on PATH."
 fi
-echo "  Retained window capture requires an approved AOF-managed client."
+echo "  For window screenshots, approve the local MCP server (docs/arch-kde-install.md)."
 exit "$failed"

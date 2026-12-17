@@ -304,27 +304,43 @@ input. Review the Stop audit hook through Codex before trusting it.
 
 ## Exact window capture
 
-Skip this section for a standalone Codex install. Retained capture currently
-requires an approved MCP executable **and** a supervised Codex process.
-The daemon checks the live AOF service, parent process and runtime cgroup.
-Installing the plugin alone cannot satisfy that check.
+A standard Codex install can take screenshots through Seatgeist. Skip
+this step if all you need is window discovery or accessibility.
 
-If you operate that environment, inspect the existing permission first.
-The following commands check the grant, authorize the installed daemon for
-KWin's restricted screenshot interface and report available backends.
+First check for an existing grant. If one exists, review
+[what changing it does](mcp-tools.md#revocable-local-capture-permission)
+before continuing.
 
 ```bash
 python3 scripts/local-capture-permission.py status
+```
+
+On a fresh install, the first command below lets the daemon use KWin's
+screenshot interface. The second approves the installed MCP server for
+individual windows. **Any client running that binary under your account**
+can request screenshots of policy-allowed windows, including covered ones.
+This does not grant whole-display capture or permission to send input.
+
+```bash
 scripts/install-kwin-screenshot-authorization.py
+python3 scripts/local-capture-permission.py enable --allow-exact-windows
 seatgeist-cli capture-backends
 ```
 
-KWin authorization and client permission are separate. See
-[local capture permissions](mcp-tools.md#revocable-local-capture-permission)
-before granting access. The enable command replaces the grant and changes
-its generation. Do not copy a display ID from an example or overwrite an
-existing managed grant. A backend listed as available does not prove that a
-particular client can capture a window.
+The default binary is `~/.local/bin/seatgeist-mcp`. If you installed it
+elsewhere, pass its absolute path with `--mcp-binary`. After upgrading the
+binary, review it, run the enable command again and start a fresh Codex
+session. The old approval only covers the previous build.
+
+To check the whole path, open a blank editor and ask Codex to find that
+window, open a Seatgeist window session, show one preview and close the
+session without sending input or closing the editor.
+
+To stop further capture, run this at any time.
+
+```bash
+python3 scripts/local-capture-permission.py revoke
+```
 
 ## Approval Flow
 

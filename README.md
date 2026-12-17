@@ -15,10 +15,9 @@ With the optional KWin plugins, an agent can use its own keyboard and
 pointer in a compatible Wayland window while you keep typing in another.
 
 **Experimental, built from source.** Arch Linux is the main development
-environment. A standard Codex install can read window information and
-accessibility data. Repeated screenshots of a specific window and independent
-input require a client managed by the AOF agent supervisor.
-[How capture permissions work](docs/mcp-tools.md#revocable-local-capture-permission)
+environment. You can use a standard Codex install. Window discovery and
+accessibility work without screenshot access. To let Codex see a window,
+[approve the local MCP server](docs/arch-kde-install.md#exact-window-capture).
 
 ## Try it before you install
 

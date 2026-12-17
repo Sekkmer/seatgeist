@@ -40,7 +40,7 @@ an older daemon rejects registration rather than guessing a wire format.
 
 ## Build and install
 
-First check the [managed capture requirements](arch-kde-install.md#exact-window-capture).
+First check the [exact window capture requirements](arch-kde-install.md#exact-window-capture).
 The agent seat needs a retained session. The activity plugin reports physical
 input so the daemon can pause when you interact with the target. Build both
 against the installed KWin version and rebuild after each KWin update.

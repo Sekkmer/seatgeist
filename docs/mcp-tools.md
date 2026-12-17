@@ -246,39 +246,44 @@ targets rather than producing a picker.
 
 ### Revocable local capture permission
 
-The operator configures an owner-only permission document at
-`$XDG_CONFIG_HOME/seatgeist/local-capture-access.json`. It grants no portal,
-network publication, input, or remote-control credentials. Enable only the
-intended local sources (display IDs come from `seatgeist-cli monitors`):
+Capture is off until you approve a client and its sources. Follow the
+[setup guide](arch-kde-install.md#exact-window-capture) for KWin access.
+To approve the installed MCP server for individual windows, run:
 
 ```sh
-python3 scripts/local-capture-permission.py enable --allow-exact-windows --display-id HDMI-A-1
+python3 scripts/local-capture-permission.py enable --allow-exact-windows
 python3 scripts/local-capture-permission.py status
-python3 scripts/local-capture-permission.py revoke
 ```
 
-The HDMI connector above is an example, not a default. Missing/disabled/malformed
-permission fails closed. Revocation takes effect on the next retained frame,
-including waits and post-action images, without a daemon restart; changing the
-grant generation also invalidates existing sessions even after reenabling.
-Metadata/status and closing a session remain possible. Permission changes get
-an owner-only audit event alongside the document. Screenshot files already
-delivered are not remotely recalled or deleted by revocation.
+A new grant uses version 2 with `client: "local-mcp"`. It works without a
+supervisor. **Any program running the approved MCP server under your user
+account can request the granted captures.** The daemon checks the kernel's
+Unix socket peer UID and PID, process start time and SHA-256 of the live
+executable. No tool name, parent label or client-supplied PID proves identity.
+Each session still belongs to the process that opened it.
 
-The grant pins the installed MCP executable SHA-256. For each capture, the
-daemon authenticates the socket peer PID/UID, live process start time, parent,
-and kernel AOF agent cgroup. Its Codex parent must itself be a live direct
-child of systemd's current `aof-supervisor.service` MainPID, with the same
-exact supervisor-generation/agent runtime cgroup. Neither a caller-provided
-tool/agent name nor `/proc/comm` alone grants permission. The local systemd
-service identity and AOF cgroup layout are an explicitly checked integration:
-unavailable or changed authentication fails closed, with no portal fallback.
-No AOF operator/control API access is granted to the Seatgeist daemon.
-An enrolled remote host with an existing `aof-remote.service` grant must
-match that unit's MainPID, delegated supervisor cgroup and exact worker
-ancestry. This route permits only exact windows, even when display IDs exist
-in the document. The enable command above creates a desktop grant. Do not
-replace an enrolled host's permission with it.
+The helper pins `~/.local/bin/seatgeist-mcp` by default. You can specify
+`--mcp-binary PATH` once per trusted build. Each enable replaces the list
+of builds and sources. To include a display, pass `--display-id ID` with
+its exact ID from `seatgeist-cli monitors`. The grant does not authorize
+input, portal consent or publication.
+
+To stop capture, run `python3 scripts/local-capture-permission.py revoke`.
+The daemon checks the owner-only file
+`$XDG_CONFIG_HOME/seatgeist/local-capture-access.json` (normally under
+`~/.config`) before and after each frame, including waits and post-action
+images. A missing, malformed or disabled grant blocks delivery. Every
+enable or revoke rotates the generation and records an audit event beside
+the file. Old sessions cannot resume capture after reapproval. You can
+still check status or close them. Revocation cannot recall earlier images.
+
+**Existing managed installations.** Version 1 grants still require the
+original AOF service, its live systemd MainPID, direct Codex ancestry and
+matching worker cgroup. Remote grants remain window-only. Failed checks
+never fall back to local access. Re-enabling a managed grant preserves
+its service. To deliberately change to the broader local client scope,
+first revoke it, then use `enable --replace-managed --allow-exact-windows`.
+Upgrade the daemon before switching because older builds reject version 2.
 
 Windows retain exact UUID/app/PID/process-generation identity and existing app
 policy. Display IDs must be explicitly listed in the grant and match the live
