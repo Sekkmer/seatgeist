@@ -3,6 +3,17 @@ name: seatgeist-computer-use
 description: Use KDE Plasma desktop computer-use tools through Seatgeist MCP when a task requires seeing, clicking, typing, controlling windows, reading screenshots, or operating GUI applications on Linux/KDE.
 ---
 
+For an exact KWin UUID, prefer `window_session(operation="inspect")` for one
+image or `operation="open", first_frame=true` for interaction. Supply
+`requested_window_id` and check the returned lease or release status. Use
+only fields advertised by the current connector. Preview-based clicks and
+drags can return the next image and revision directly. Check that result
+before requesting another screenshot. For delayed changes, prefer
+`visual_wait="changed_stable"` with the last revision or `wait_for_element`
+with an exact accessible name. An unconfirmed observation never justifies
+replaying input. On launch timeout read `launch_observation` before querying
+inventory again. Candidate windows carry no launch ownership.
+
 Use terminal commands, files, APIs, and structured integrations first when they solve the task directly.
 
 When GUI state matters, use Seatgeist tools through MCP:
@@ -31,10 +42,16 @@ pinned session, use `window_session` with `operation=renew` and the same
 `session_id`; renewal revalidates the original KWin id/app/PID and fails closed
 instead of binding a replacement. Close the session when
 finished. If status reports `active=false`, discard the session id immediately.
-Use expert `seatgeist.capture_open` only when the task explicitly needs a
-user-approved monitor or virtual output rather than a window. Treat
-`requested_source_id` as intent only, never portal authorization, and do not
-expect sticky raw control or restore-token persistence for those source types.
+Retained capture requires the operator's revocable local-capture permission.
+It authenticates the actual MCP process and its live AOF-managed Codex
+parent. An enrolled remote worker can use exact windows only. If permission
+is missing or revoked, stop without switching identities, portals or backends.
+For a requested display, use expert `seatgeist.capture_open` with
+`source=monitor` and an exact `requested_source_id` from `list_monitors` that
+the operator has approved. This uses direct KWin capture with no picker and
+is observation-only, not sticky raw control. Missing IDs and virtual outputs
+are rejected without a chooser. Do not guess the active window or display,
+and never substitute the whole display after an exact-window failure.
 Treat `last_end_reason=portal_closed` or `portal_monitor_failed` as revoked or
 lost capture authority: do not retry capture, raw input, or another portal open
 automatically. An open returning `consent_cancelled` is also a terminal user
@@ -108,9 +125,9 @@ runs the daemon's current safety and policy checks.
 
 After a daemon restart, open the same exact requested window again rather than
 reusing the expired session id. Exact KWin UUID capture is newly authorized and
-does not require portal restore tokens or a chooser. Portal persistence rules
-still apply only to explicitly requested monitor, virtual-output, or generic
-window ScreenCast sessions.
+does not require portal restore tokens or a chooser. Retained capture does not
+request portal selection; explicit expert portal diagnostics are separate and
+still require operator consent.
 
 1. Call `seatgeist.computer_use_readiness` before acting. Treat the explicit action-family state as canonical: satisfy `needs_approval`, reuse the returned opaque `desktop_revision` for `needs_guard`, and do not attempt `blocked` or `unavailable` actions.
 2. Call `seatgeist.observe` before acting. Include a bounded screenshot only when visual state matters.

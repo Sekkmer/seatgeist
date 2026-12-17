@@ -40,7 +40,7 @@ pub use protocol::{
     ScreenshotTransform, ScrollPointerRequest, SelectItemRequest, SelectMenuRequest,
     SemanticWindowHandle, SessionExecutionStatus, SessionFocusLeaseStatus, SetPanicStopRequest,
     SetTextFieldRequest, SetValueRequest, SpectacleStatus, TargetWindowGuard, TextAttribute,
-    ToggleCheckRequest, TraceJsonExpectation, TraceStep, TypeTextRequest, UinputStatus,
+    ToggleCheckRequest, TraceJsonExpectation, TraceStep, TypeTextRequest, UinputStatus, VisualWait,
     WaitForChangeRequest, WaitForChangeResult, WindowActivationMode, WindowCaptureOpenRequest,
     WindowInventory, WindowInventoryWaitRequest, WindowInventoryWaitResult, WindowPlacementAnchor,
     XkbKeymapStatus,

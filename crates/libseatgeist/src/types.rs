@@ -240,7 +240,16 @@ pub struct PolicyDecision {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VisualWaitResult {
+    pub confirmed: bool,
+    pub samples: u32,
+    pub elapsed_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Observation {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visual_wait: Option<VisualWaitResult>,
     pub active_window: Option<WindowInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_window: Option<WindowInfo>,

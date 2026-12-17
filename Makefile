@@ -48,6 +48,7 @@ validate-computer-use-baseline: validate-kwin-bridge
 	scripts/test-computer-use-baseline.py
 	scripts/test-check-local-codex-install.py
 	scripts/test-deploy-seatgeistd-user.py
+	scripts/test-local-capture-permission.py
 	scripts/test-install-kwin-screenshot-authorization.py
 	scripts/test-plugin-hook-resolution.py
 	scripts/test-kwin-activity-preflight.py

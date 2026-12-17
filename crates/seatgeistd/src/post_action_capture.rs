@@ -3,7 +3,7 @@ use libseatgeist::{ActionResult, CaptureSnapshotRequest, DaemonRequest, PostActi
 
 pub(crate) async fn validate(
     request: &DaemonRequest,
-    image: &PostActionImageOptions,
+    image: &mut PostActionImageOptions,
     runtime: &super::DaemonRuntime,
 ) -> Result<()> {
     runtime
@@ -16,6 +16,19 @@ pub(crate) async fn validate(
         .status(&image.session_id)
         .await;
     validate_target_binding(request, &image.session_id, &interaction)?;
+    if let Some(
+        VisualWait::Change { after_revision } | VisualWait::ChangedStable { after_revision },
+    ) = &image.visual_wait
+    {
+        let edge = runtime
+            .capture_session_store
+            .comparison_edge(&image.session_id, after_revision)
+            .await?;
+        if image.max_edge.is_some_and(|cap| edge > cap) {
+            bail!("visual wait requires the original preview scale");
+        }
+        image.max_edge = Some(edge);
+    }
     let windows = runtime
         .window_backend
         .list_windows()
@@ -59,6 +72,62 @@ fn validate_target_binding(
     Ok(())
 }
 
+use libseatgeist::{CaptureFrameResult, VisualWait, types::VisualWaitResult};
+use std::time::{Duration, Instant};
+
+fn matches(wait: &VisualWait, previous: Option<&str>, revision: &str) -> bool {
+    let stable = previous == Some(revision);
+    match wait {
+        VisualWait::Stable => stable,
+        VisualWait::Change { after_revision } => revision != after_revision,
+        VisualWait::ChangedStable { after_revision } => stable && revision != after_revision,
+    }
+}
+
+pub(crate) async fn sample(
+    image: &PostActionImageOptions,
+    store: &super::capture::CaptureSessionStore,
+) -> Result<(CaptureFrameResult, Option<VisualWaitResult>)> {
+    let started = Instant::now();
+    let budget = Duration::from_millis(image.timeout_ms);
+    let mut previous = None;
+    let mut samples = 0;
+    loop {
+        let remaining = budget.saturating_sub(started.elapsed());
+        let frame = store
+            .snapshot(CaptureSnapshotRequest {
+                session_id: image.session_id.clone(),
+                output: image.output.clone(),
+                max_edge: image.max_edge,
+                timeout_ms: if image.visual_wait.is_some() {
+                    (remaining.as_millis() as u64).max(1)
+                } else {
+                    image.timeout_ms
+                },
+            })
+            .await?;
+        let Some(wait) = &image.visual_wait else {
+            return Ok((frame, None));
+        };
+        samples += 1;
+        let elapsed = started.elapsed();
+        let confirmed = elapsed <= budget && matches(wait, previous.as_deref(), &frame.revision);
+        let interval = Duration::from_millis(100);
+        if confirmed || elapsed + interval >= budget || samples >= 32 {
+            return Ok((
+                frame,
+                Some(VisualWaitResult {
+                    confirmed,
+                    samples,
+                    elapsed_ms: elapsed.as_millis() as u64,
+                }),
+            ));
+        }
+        previous = Some(frame.revision);
+        tokio::time::sleep(interval).await;
+    }
+}
+
 pub(crate) async fn attach(
     image: &PostActionImageOptions,
     action: &mut ActionResult,
@@ -83,15 +152,7 @@ pub(crate) async fn attach(
         mark_unavailable(action);
         return;
     }
-    let result = runtime
-        .capture_session_store
-        .snapshot(CaptureSnapshotRequest {
-            session_id: image.session_id.clone(),
-            output: image.output.clone(),
-            max_edge: image.max_edge,
-            timeout_ms: image.timeout_ms,
-        })
-        .await;
+    let result = sample(image, &runtime.capture_session_store).await;
     let _ = runtime.journal.record_post_action_capture_step(
         "interaction_post_action_capture_finish",
         &image.session_id,
@@ -100,8 +161,9 @@ pub(crate) async fn attach(
         result.is_ok(),
     );
     match result {
-        Ok(frame) => {
+        Ok((frame, wait)) => {
             if let Some(observation) = action.observation.as_mut() {
+                observation.visual_wait = wait;
                 observation.screenshot_path = Some(frame.screenshot.path.display().to_string());
                 observation.revision = Some(frame.revision);
             }
@@ -137,6 +199,26 @@ fn expected_action_window_id(request: &DaemonRequest) -> Option<&str> {
 mod tests {
     use super::*;
     use libseatgeist::{TargetWindowGuard, TypeTextRequest};
+
+    #[test]
+    fn change_and_stability_are_distinct() {
+        let wait = VisualWait::ChangedStable {
+            after_revision: "old".into(),
+        };
+        assert!(!matches(&wait, Some("old"), "old"));
+        assert!(!matches(&wait, Some("old"), "new"));
+        assert!(!matches(&wait, Some("new"), "old"));
+        assert!(matches(&wait, Some("new"), "new"));
+        assert!(matches(
+            &VisualWait::Change {
+                after_revision: "old".into()
+            },
+            None,
+            "new"
+        ));
+        assert!(!matches(&VisualWait::Stable, None, "new"));
+        assert!(matches(&VisualWait::Stable, Some("old"), "old"));
+    }
 
     #[test]
     fn extracts_only_explicit_action_destinations() {

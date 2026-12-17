@@ -584,7 +584,17 @@ pub struct PostActionOptions {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VisualWait {
+    Change { after_revision: String },
+    Stable,
+    ChangedStable { after_revision: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PostActionImageOptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visual_wait: Option<VisualWait>,
     pub session_id: String,
     pub output: PathBuf,
     pub max_edge: Option<u32>,

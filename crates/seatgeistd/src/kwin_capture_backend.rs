@@ -35,12 +35,13 @@ pub(crate) struct KwinWindowScreenBackend;
 #[derive(Debug)]
 struct KwinWindowFrameCapture {
     window_id: String,
+    monitor: Option<libseatgeist::MonitorInfo>,
 }
 
 #[async_trait]
 impl OneShotFrameCapture for KwinWindowFrameCapture {
     async fn capture(&self, request: &FrameRequest) -> BackendResult<ScreenshotInfo> {
-        capture_kwin_window(&self.window_id, request)
+        capture_kwin_exact(&self.window_id, self.monitor.as_ref(), request)
             .await
             .map_err(|error| {
                 SeatgeistError::BackendUnavailable(format!(
@@ -55,7 +56,7 @@ impl ScreenBackend for KwinWindowScreenBackend {
     async fn capabilities(&self) -> BackendResult<CaptureCapabilities> {
         Ok(CaptureCapabilities {
             backend: "kwin_screenshot2_window".to_string(),
-            source_types: vec![CaptureSourceType::Window],
+            source_types: vec![CaptureSourceType::Window, CaptureSourceType::Monitor],
             retained_sessions: false,
             wait_for_frame: true,
             restore_tokens: false,
@@ -85,32 +86,58 @@ impl ScreenBackend for KwinWindowScreenBackend {
                     .to_string(),
             ));
         }
-        let CaptureSource::Window {
-            requested_window_id: Some(window_id),
-        } = request.source
-        else {
-            return Err(SeatgeistError::InvalidRequest(
-                "KWin exact-window capture requires one explicit KWin window id".to_string(),
-            ));
+        let (window_id, monitor) = match request.source {
+            CaptureSource::Window {
+                requested_window_id: Some(id),
+            } => (id, None),
+            CaptureSource::Monitor {
+                requested_monitor_id: Some(id),
+            } => {
+                let monitor = self
+                    .list_monitors()
+                    .await?
+                    .into_iter()
+                    .find(|monitor| monitor.id == id)
+                    .ok_or_else(|| {
+                        SeatgeistError::InvalidRequest(
+                            "KWin requested display does not exist".into(),
+                        )
+                    })?;
+                (id, Some(monitor))
+            }
+            _ => {
+                return Err(SeatgeistError::InvalidRequest(
+                    "KWin direct capture requires an explicit window UUID or display ID".into(),
+                ));
+            }
         };
         let window_id = window_id.trim();
-        if Uuid::parse_str(window_id).is_err() {
+        if monitor.is_none() && Uuid::parse_str(window_id).is_err() {
             return Err(SeatgeistError::InvalidRequest(
                 "KWin exact-window capture requires a valid UUID window id".to_string(),
             ));
         }
         let window_id = window_id.to_string();
+        let backend = if monitor.is_some() {
+            "kwin_screenshot2_display"
+        } else {
+            "kwin_screenshot2_window"
+        };
         Ok(Box::new(OneShotCaptureSession::new(
             CaptureSessionMetadata {
                 id: format!("kwin-window-{}", Uuid::new_v4().simple()),
-                backend: "kwin_screenshot2_window".to_string(),
-                source_type: CaptureSourceType::Window,
+                backend: backend.to_string(),
+                source_type: if monitor.is_some() {
+                    CaptureSourceType::Monitor
+                } else {
+                    CaptureSourceType::Window
+                },
                 source_id: Some(window_id.clone()),
                 restore_token_reference: None,
                 consent_required: false,
                 occlusion_possible: false,
             },
-            Arc::new(KwinWindowFrameCapture { window_id }),
+            Arc::new(KwinWindowFrameCapture { window_id, monitor }),
         )))
     }
 }
@@ -142,6 +169,8 @@ impl RoutedScreenBackend {
             request.source,
             CaptureSource::Window {
                 requested_window_id: Some(_)
+            } | CaptureSource::Monitor {
+                requested_monitor_id: Some(_)
             }
         )
     }
@@ -184,8 +213,9 @@ struct RawCaptureMetadata {
     window_id: Option<String>,
 }
 
-async fn capture_kwin_window(
+async fn capture_kwin_exact(
     window_id: &str,
+    monitor: Option<&libseatgeist::MonitorInfo>,
     request: &FrameRequest,
 ) -> anyhow::Result<ScreenshotInfo> {
     if request.timeout_ms == 0 {
@@ -223,14 +253,32 @@ async fn capture_kwin_window(
     let pipe = Fd::from(&writer);
     let results: HashMap<String, OwnedValue> = tokio::time::timeout(
         Duration::from_millis(request.timeout_ms),
-        proxy.call("CaptureWindow", &(window_id, options, pipe)),
+        proxy.call(
+            if monitor.is_some() {
+                "CaptureScreen"
+            } else {
+                "CaptureWindow"
+            },
+            &(window_id, options, pipe),
+        ),
     )
     .await
     .map_err(|_| anyhow::anyhow!("KWin CaptureWindow timed out"))??;
     drop(writer);
     let bytes = read_task.await??;
     let metadata = decode_metadata(&results)?;
-    verify_window_id(window_id, metadata.window_id.as_deref())?;
+    if let Some(monitor) = monitor {
+        if metadata.width != monitor.physical_width
+            || metadata.height != monitor.physical_height
+            || (metadata.scale - monitor.scale_factor).abs() > 0.001
+        {
+            anyhow::bail!(
+                "KWin exact display returned mismatched dimensions or scale; no fallback"
+            );
+        }
+    } else {
+        verify_window_id(window_id, metadata.window_id.as_deref())?;
+    }
     let rgba = decode_premultiplied_qimage(&bytes, &metadata)?;
     // The pipe payload can be another full native-resolution frame. Release it
     // before resize/PNG encoding so an 8K capture does not retain both source
@@ -242,7 +290,12 @@ async fn capture_kwin_window(
     let logical_height = logical_capture_extent(metadata.height, metadata.scale);
     Ok(ScreenshotInfo {
         path: output,
-        backend: "kwin_screenshot2_window".to_string(),
+        backend: if monitor.is_some() {
+            "kwin_screenshot2_display"
+        } else {
+            "kwin_screenshot2_window"
+        }
+        .to_string(),
         occlusion_possible: false,
         source_width: metadata.width,
         source_height: metadata.height,
@@ -259,7 +312,7 @@ async fn capture_kwin_window(
             scale_y: f64::from(output_height) / f64::from(logical_height),
         },
         coordinate_space: CoordinateSpace::WindowLocal,
-        monitors: Vec::new(),
+        monitors: monitor.into_iter().cloned().collect(),
     })
 }
 
@@ -530,6 +583,31 @@ mod tests {
         assert!(!requests[0].persist);
         assert_eq!(requests[0].restore_token_reference, None);
         assert!(portal.requests.lock().expect("portal requests").is_empty());
+    }
+
+    #[tokio::test]
+    async fn router_uses_only_exact_backend_for_explicit_display_without_picker() {
+        let exact = recording("exact");
+        let portal = recording("portal");
+        let router = RoutedScreenBackend::with_backends(exact.clone(), portal.clone());
+        router
+            .open_capture(request(CaptureSource::Monitor {
+                requested_monitor_id: Some("DP-1".into()),
+            }))
+            .await
+            .expect("mock capture request");
+        assert_eq!(
+            exact.requests.lock().expect("mock capture request").len(),
+            1
+        );
+        assert!(
+            portal
+                .requests
+                .lock()
+                .expect("mock capture request")
+                .is_empty()
+        );
+        assert!(!exact.requests.lock().expect("mock capture request")[0].persist);
     }
 
     #[tokio::test]

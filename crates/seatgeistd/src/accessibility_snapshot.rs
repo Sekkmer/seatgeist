@@ -179,25 +179,82 @@ fn validate_context(
 }
 pub(crate) fn refusal(error: anyhow::Error) -> DaemonResponse {
     let message = format!("{error:#}");
-    let reason = if message.contains("owner_mismatch") {
-        "accessibility_ref_owner_mismatch"
-    } else if message.contains("snapshot_expired") {
-        "accessibility_snapshot_expired"
-    } else if message.contains("ref_invalid") {
-        "accessibility_ref_invalid"
+    let lower = message.to_ascii_lowercase();
+    let (kind, reason, hint) = if lower.contains("app policy") {
+        (
+            ErrorKind::AppDenied,
+            "protected_application",
+            "Stop. Do not retry through another backend.",
+        )
+    } else if lower.contains("owner_mismatch") {
+        (
+            ErrorKind::SessionOwnerMismatch,
+            "accessibility_ref_owner_mismatch",
+            "Use the original owner or obtain your own snapshot.",
+        )
+    } else if lower.contains("snapshot_expired") {
+        (
+            ErrorKind::TargetMismatch,
+            "accessibility_snapshot_expired",
+            "Take a fresh snapshot.",
+        )
+    } else if lower.contains("ref_invalid") {
+        (
+            ErrorKind::Validation,
+            "accessibility_ref_invalid",
+            "Check the qualified ref and snapshot bounds.",
+        )
+    } else if lower.contains("advertised an unreachable")
+        || lower.contains("org.a11y.bus")
+        || lower.contains("connection refused")
+    {
+        (
+            ErrorKind::AccessibilityUnavailable,
+            "accessibility_bus_unavailable",
+            "Check the advertised AT-SPI bus and isolate test brokers. Do not retry the same ref.",
+        )
+    } else if lower.contains("deadline") || lower.contains("timed out") {
+        (
+            ErrorKind::AccessibilityUnavailable,
+            "accessibility_timeout",
+            "Use a smaller skeleton or drill one subtree.",
+        )
+    } else if lower.contains("accessibility_no_window") {
+        (
+            ErrorKind::AccessibilityUnavailable,
+            "accessibility_no_window",
+            "No accessible window for this PID. Check application accessibility or inspect the authorized exact window.",
+        )
+    } else if lower.contains("accessibility_ambiguous") {
+        (
+            ErrorKind::TargetMismatch,
+            "accessibility_ambiguous",
+            "Multiple matching windows. Resolve the ambiguity before acting.",
+        )
+    } else if lower.contains("accessibility_identity_mismatch")
+        || lower.contains("target-window correlation failed")
+    {
+        (
+            ErrorKind::TargetMismatch,
+            "accessibility_identity_mismatch",
+            "Refresh inventory and check the exact app, PID and window. Do not guess.",
+        )
+    } else if lower.contains("accessibility_discovery_failed") {
+        (
+            ErrorKind::AccessibilityUnavailable,
+            "accessibility_discovery_failed",
+            "Check the AT-SPI registry and target application.",
+        )
     } else {
-        "accessibility_ref_stale"
+        (
+            ErrorKind::TargetMismatch,
+            "accessibility_ref_stale",
+            "Take a fresh snapshot before acting.",
+        )
     };
+    let message = format!("{message}; next step: {hint}");
     DaemonResponse::Error {
-        kind: if message.contains("app policy") {
-            ErrorKind::AppDenied
-        } else if reason == "accessibility_ref_owner_mismatch" {
-            ErrorKind::SessionOwnerMismatch
-        } else if reason == "accessibility_ref_invalid" {
-            ErrorKind::Validation
-        } else {
-            ErrorKind::TargetMismatch
-        },
+        kind,
         reason_code: Some(reason.into()),
         message,
         disposition: Some(ActionDisposition::not_delivered(RetryAdvice::AfterChange)),
@@ -283,7 +340,12 @@ async fn snapshot_inner(
             .ok_or_else(|| anyhow::anyhow!("snapshot requires KWin target pid"))?;
         let process_generation = process_generation(pid)?;
         let r = reader.clone();
-        let matches = tokio::task::spawn_blocking(move || r.windows(pid)).await??;
+        let matches = tokio::task::spawn_blocking(move || r.windows(pid))
+            .await?
+            .context("accessibility_discovery_failed")?;
+        if matches.is_empty() {
+            bail!("accessibility_no_window: no AT-SPI window was published for the KWin process");
+        }
         let mut candidates = matches
             .into_iter()
             .filter_map(|candidate| {
@@ -295,10 +357,11 @@ async fn snapshot_inner(
                 .ok()
             })
             .collect::<Vec<_>>();
-        if candidates.len() != 1 {
-            bail!(
-                "accessibility_ref_stale: exact KWin/AT-SPI window correlation missing or ambiguous"
-            );
+        if candidates.is_empty() {
+            bail!("accessibility_identity_mismatch: no exact KWin/AT-SPI correlation");
+        }
+        if candidates.len() > 1 {
+            bail!("accessibility_ambiguous: more than one KWin/AT-SPI correlation");
         }
         let target = candidates.remove(0);
         let root_id = target.node.id.clone();
@@ -1176,5 +1239,50 @@ mod tests {
             .is_err()
         );
         assert_eq!(reader.writes.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[cfg(test)]
+mod failure_tests {
+    use super::*;
+    #[test]
+    fn discovery_problems_do_not_masquerade_as_stale_refs() {
+        for (detail, expected) in [
+            (
+                "accessibility_discovery_failed: AT-SPI bus advertised an unreachable Unix socket",
+                "accessibility_bus_unavailable",
+            ),
+            (
+                "accessibility_discovery_failed: timed out",
+                "accessibility_timeout",
+            ),
+            ("accessibility_no_window", "accessibility_no_window"),
+            ("accessibility_ambiguous", "accessibility_ambiguous"),
+            (
+                "accessibility_identity_mismatch",
+                "accessibility_identity_mismatch",
+            ),
+            (
+                "accessibility_ref_stale: target process generation changed",
+                "accessibility_ref_stale",
+            ),
+            ("app policy denied snapshot", "protected_application"),
+        ] {
+            let DaemonResponse::Error {
+                reason_code,
+                disposition,
+                message,
+                ..
+            } = refusal(anyhow::anyhow!(detail))
+            else {
+                unreachable!("refusal must return an error")
+            };
+            assert_eq!(reason_code.as_deref(), Some(expected));
+            assert!(message.contains("next step"));
+            assert_eq!(
+                disposition,
+                Some(ActionDisposition::not_delivered(RetryAdvice::AfterChange))
+            );
+        }
     }
 }

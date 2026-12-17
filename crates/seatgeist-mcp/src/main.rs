@@ -8,6 +8,7 @@ use std::{
 
 mod capture;
 mod readiness;
+mod workflow;
 
 use anyhow::{Context, Result, anyhow, bail};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
@@ -308,7 +309,7 @@ impl McpServer {
             "tools/list" => Ok(json!({ "tools": tool_definitions(self.tool_profile) })),
             "resources/list" => Ok(json!({ "resources": [] })),
             "resources/templates/list" => Ok(json!({ "resourceTemplates": [] })),
-            "tools/call" => self.handle_tool_call(&request.params),
+            "tools/call" => workflow::measured(|| self.handle_tool_call(&request.params)),
             _ => {
                 return JsonRpcResponse::error(
                     id,
@@ -348,10 +349,27 @@ impl McpServer {
             self.readiness_cache.invalidate()?;
         }
         let request = daemon_request_for_tool(name, &arguments)?;
+        if matches!(request, DaemonRequest::WindowCaptureOpen(_)) {
+            return workflow::opening(name, &arguments, request, |r| {
+                self.send_daemon_request(r, None)
+            });
+        }
         let attach_image = image_attachment_requested(&request, &arguments)?;
         let response_options = response_options_for_request(&request, &arguments)?;
+        let element = workflow::ElementWait::parse(&arguments, &request)?;
+        let launch = if let DaemonRequest::LaunchWindow(r) = &request {
+            Some((r.desktop_entry.clone(), self.inventory()))
+        } else {
+            None
+        };
         let response = self.send_daemon_request(request, response_options)?;
-        let result = tool_result_from_daemon(name, &response, attach_image);
+        let mut result = tool_result_from_daemon(name, &response, attach_image);
+        if let Some((entry, before)) = launch {
+            self.launch_report(&mut result, &entry, before);
+        }
+        if let Some(wait) = element {
+            wait.finish(self, &response, &mut result);
+        }
         if name == "seatgeist.computer_status"
             && matches!(response, DaemonResponse::ComputerUseReadiness(_))
         {
@@ -411,6 +429,7 @@ impl McpServer {
                 _ => bail!("daemon does not support atomic Shift drag; no input sent"),
             }
         }
+        workflow::count_request();
         libseatgeist::transport::send(&self.socket, &request_envelope(request, response_options))
             .context("serialize daemon request")
     }
@@ -455,7 +474,7 @@ impl JsonRpcResponse {
 fn initialize_result(profile: ToolProfile) -> Value {
     let instructions = match profile {
         ToolProfile::Core => {
-            "Seatgeist core mode exposes six bounded tools. Call computer_status once when needed, open one window_session for retained capture and sticky raw control, snapshot for one retained image or format=accessibility with an exact window_id and skeleton/drill refs, act for exactly one policy-gated action (including invoke_ref) plus its settled observation, wait for bounded visual change, and panic_stop for emergency state."
+            "Seatgeist core mode exposes six bounded tools. Call computer_status once when needed, use window_session inspect for one image or open with first_frame=true for retained capture and sticky raw control, snapshot for one retained image or format=accessibility with an exact window_id and skeleton/drill refs, act for exactly one policy-gated action (including invoke_ref) plus its settled observation, wait for bounded visual change, and panic_stop for emergency state."
         }
         ToolProfile::Expert | ToolProfile::All => SERVER_INSTRUCTIONS,
     };
@@ -1161,7 +1180,9 @@ fn image_attachment_requested(request: &DaemonRequest, arguments: &Value) -> Res
         DaemonRequest::CaptureSnapshot(_) | DaemonRequest::CaptureWait(_) => {
             Ok(requested.unwrap_or(true))
         }
-        request if request.returns_action() => Ok(requested.unwrap_or(false)),
+        request if request.returns_action() => {
+            Ok(requested.unwrap_or_else(|| workflow::image_default(request, arguments)))
+        }
         _ => Ok(false),
     }
 }
@@ -1174,6 +1195,21 @@ fn response_options_for_request(
         return Ok(None);
     }
     let observe_after = optional_bool(arguments, "observe_after")?.unwrap_or(true);
+    let visual_wait = workflow::visual_wait(arguments)?;
+    if visual_wait.is_some() && (!observe_after || arguments["include_image"] == false) {
+        bail!("visual_wait requires observation and a retained image");
+    }
+    if arguments.get("visual_after_revision").is_some()
+        && !matches!(
+            visual_wait,
+            Some(
+                libseatgeist::VisualWait::Change { .. }
+                    | libseatgeist::VisualWait::ChangedStable { .. }
+            )
+        )
+    {
+        bail!("visual_after_revision requires change or changed_stable");
+    }
     let requested_condition = optional_string(arguments, "settle_condition")?
         .map(|value| {
             value
@@ -1199,7 +1235,7 @@ fn response_options_for_request(
         .unwrap_or(DEFAULT_POST_ACTION_SETTLE_TIMEOUT_MS);
     let settle_interval_ms = optional_u64(arguments, "settle_interval_ms")?
         .unwrap_or(DEFAULT_POST_ACTION_SETTLE_INTERVAL_MS);
-    let include_image = optional_bool(arguments, "include_image")?.unwrap_or(false);
+    let include_image = image_attachment_requested(request, arguments)?;
     let capture_session_id = optional_string(arguments, "capture_session_id")?;
     let image_output = optional_string(arguments, "image_output")?;
     let image_max_edge = optional_u64(arguments, "image_max_edge")?
@@ -1219,7 +1255,15 @@ fn response_options_for_request(
             .ok_or_else(|| {
                 anyhow!("include_image=true requires capture_session_id or a sticky session_id")
             })?;
+        // Preview-derived input gets a settled image by default. Explicit
+        // include_image=true keeps the existing single-frame fast path.
+        let visual_wait = visual_wait.or_else(|| {
+            arguments["include_image"]
+                .is_null()
+                .then_some(libseatgeist::VisualWait::Stable)
+        });
         Some(PostActionImageOptions {
+            visual_wait,
             session_id,
             output: match image_output {
                 Some(output) => output.into(),
@@ -1854,6 +1898,23 @@ fn compact_tool_text_inner(tool_name: &str, response: &DaemonResponse) -> String
                 .message
                 .clone()
                 .unwrap_or_else(|| format!("action {} ok={}", result.id, result.ok));
+            let mut message = message;
+            if let Some(o) = &result.observation {
+                if let Some(image) = &result.screenshot
+                    && let Some(rev) = &o.revision
+                {
+                    message.push_str(&format!(
+                        " preview={}x{} capture_revision={rev}",
+                        image.output_width, image.output_height
+                    ));
+                }
+                if let Some(wait) = &o.visual_wait {
+                    message.push_str(&format!(
+                        " visual_confirmed={} visual_samples={} visual_ms={}",
+                        wait.confirmed, wait.samples, wait.elapsed_ms
+                    ));
+                }
+            }
             match result
                 .observation
                 .as_ref()
@@ -3531,6 +3592,22 @@ fn target_guard_properties() -> Vec<(&'static str, Value)> {
 fn post_action_properties() -> Vec<(&'static str, Value)> {
     vec![
         (
+            "visual_wait",
+            json!({"type":"string","enum":["change","stable","changed_stable"],"description":"One action then bounded frames on its pinned session. change compares the last preview. stable requires two equal samples. image_timeout_ms bounds sampling. Check visual_wait.confirmed before inferring a change."}),
+        ),
+        (
+            "visual_after_revision",
+            json!({"type":"string","description":"Latest matching session revision for change or changed_stable. Defaults to capture_revision."}),
+        ),
+        (
+            "wait_for_element",
+            json!({"type":"string","description":"Observe a named visible AT-SPI element after a session-bound raw or targeted semantic action and return its qualified ref. Never repeats input."}),
+        ),
+        (
+            "element_timeout_ms",
+            json!({"type":"integer","minimum":1,"maximum":10000,"description":"Time budget for wait_for_element. Defaults to 5000ms."}),
+        ),
+        (
             "observe_after",
             json!({"type": "boolean", "description": "Return a compact post-action observation in the same result. Defaults to true."}),
         ),
@@ -3548,7 +3625,7 @@ fn post_action_properties() -> Vec<(&'static str, Value)> {
         ),
         (
             "include_image",
-            json!({"type": "boolean", "description": "After settling, attach one bounded frame from a matching retained window session. Defaults to false and never opens portal consent."}),
+            json!({"type": "boolean", "description": "Attach a bounded same-session frame. Preview clicks and drags default to a stability check and image. Use true for one frame or false for input-only steps. visual_wait requires an image."}),
         ),
         (
             "capture_session_id",
@@ -4403,6 +4480,7 @@ mod tests {
                 .expect("nil action id parses"),
             ok: true,
             observation: Some(libseatgeist::Observation {
+                visual_wait: None,
                 active_window: None,
                 target_window: None,
                 windows: Vec::new(),
@@ -4449,6 +4527,7 @@ mod tests {
                 .expect("nil action id parses"),
             ok: false,
             observation: Some(libseatgeist::Observation {
+                visual_wait: None,
                 active_window: None,
                 target_window: None,
                 windows: Vec::new(),
@@ -7168,7 +7247,7 @@ mod tests {
         ))
     }
 
-    fn sample_screenshot_info(backend: &str) -> ScreenshotInfo {
+    pub(super) fn sample_screenshot_info(backend: &str) -> ScreenshotInfo {
         ScreenshotInfo {
             path: PathBuf::from("/tmp/seatgeist-summary.png"),
             backend: backend.to_string(),

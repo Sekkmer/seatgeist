@@ -122,6 +122,7 @@ pub(crate) async fn finish(prepared: PreparedSemanticSettle) -> Observation {
     };
     let elapsed_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
     Observation {
+        visual_wait: None,
         active_window: None,
         target_window: Some(prepared.target_window),
         windows: Vec::new(),
@@ -163,6 +164,7 @@ pub(crate) fn unchanged_observation(
     target_accessibility.children.clear();
     let revision = target_revision(&target_window, Some(&target_accessibility));
     Observation {
+        visual_wait: None,
         active_window: None,
         target_window: Some(target_window),
         windows: Vec::new(),

@@ -3,6 +3,17 @@ name: seatgeist-gui-testing
 description: Test Linux/KDE desktop apps and browser UI visually with Seatgeist when screenshots, window focus, or real GUI interaction are needed.
 ---
 
+For an exact KWin UUID, prefer `window_session(operation="inspect")` for one
+image or `operation="open", first_frame=true` for interaction. Supply
+`requested_window_id` and check the returned lease or release status. Use
+only fields advertised by the current connector. Preview-based clicks and
+drags can return the next image and revision directly. Check that result
+before requesting another screenshot. For delayed changes, prefer
+`visual_wait="changed_stable"` with the last revision or `wait_for_element`
+with an exact accessible name. An unconfirmed observation never justifies
+replaying input. On launch timeout read `launch_observation` before querying
+inventory again. Candidate windows carry no launch ownership.
+
 Start the app under test from the terminal when possible. Use Seatgeist screenshots and observations for visual confirmation, record reproduction steps, and convert the understood behavior into deterministic tests whenever practical.
 
 Workflow:

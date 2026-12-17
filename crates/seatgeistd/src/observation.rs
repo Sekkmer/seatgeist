@@ -98,6 +98,7 @@ async fn post_action_with_accessibility(
     };
     let revision = revision(&active_window, &focused_accessibility);
     Observation {
+        visual_wait: None,
         active_window,
         target_window: None,
         windows: Vec::new(),

@@ -34,6 +34,7 @@ mod kwin_bridge;
 mod kwin_capture_backend;
 mod launch_intent;
 mod launched_window;
+mod local_capture_access;
 mod observation;
 mod observation_policy;
 mod pointer_coordinates;
@@ -5093,6 +5094,11 @@ async fn execute_capture_open(
     client: Option<&JournalClientContext>,
     runtime: &DaemonRuntime,
 ) -> DaemonResponse {
+    // Omitted target is not permission to put an interactive picker in front
+    // of the operator. No automatic portal fallback exists on this route.
+    if let Err(error) = local_capture_access::require_explicit_target(&request) {
+        return daemon_error_with_kind(error, ErrorKind::Validation);
+    }
     let owner = match SessionOwner::from_client(client) {
         Ok(owner) => owner,
         Err(err) => return daemon_error_with_kind(err, ErrorKind::SessionOwnerMismatch),
@@ -5114,11 +5120,48 @@ async fn execute_capture_open(
     } else {
         None
     };
+    let target = match sticky_target.clone() {
+        Some(window) => local_capture_access::Target::Window(window),
+        None => {
+            let monitors = match runtime.screen_backend.list_monitors().await {
+                Ok(monitors) => monitors,
+                Err(err) => return daemon_error(anyhow::Error::msg(err)),
+            };
+            let Some(monitor) = monitors.into_iter().find(|monitor| {
+                Some(monitor.id.as_str()) == request.requested_source_id.as_deref()
+            }) else {
+                return daemon_error_with_kind(
+                    anyhow::anyhow!(
+                        "requested display does not exist; no capture fallback was selected"
+                    ),
+                    ErrorKind::TargetLost,
+                );
+            };
+            local_capture_access::Target::Display(monitor)
+        }
+    };
+    let authorized = match local_capture_access::AuthorizedBackend::new(
+        Arc::clone(&runtime.screen_backend),
+        Arc::clone(&runtime.window_backend),
+        runtime.app_policy.clone(),
+        client,
+        target,
+    )
+    .await
+    {
+        Ok(backend) => backend,
+        Err(error) => {
+            return daemon_error_with_kind(
+                error.context("local capture authorization failed"),
+                ErrorKind::PolicyDenied,
+            );
+        }
+    };
     let open_result = capture_open(
         request,
         owner.clone(),
         &runtime.capture_session_store,
-        runtime.screen_backend.as_ref(),
+        &authorized,
         runtime.safety_settings.preview_max_edge,
     )
     .await;
@@ -5329,6 +5372,7 @@ async fn close_window(
         id: Uuid::new_v4(),
         ok: true,
         observation: Some(Observation {
+            visual_wait: None,
             active_window,
             target_window: Some(target.clone()),
             windows: windows_after,
@@ -5650,6 +5694,7 @@ async fn launch_window(
         id: Uuid::new_v4(),
         ok: true,
         observation: Some(Observation {
+            visual_wait: None,
             active_window,
             target_window: Some(outcome.window.clone()),
             windows,
@@ -7581,6 +7626,12 @@ fn error_response(mut message: String, kind: ErrorKind) -> DaemonResponse {
 
 fn error_recovery_hint(reason: &str) -> Option<&'static str> {
     Some(match reason {
+        "local_capture_permission_denied" => {
+            "Inspect the operator's local-capture permission status and exact source grant; do not retry via a portal picker, another caller identity, or another capture backend."
+        }
+        "capture_exact_target_required" => {
+            "Select an explicit window UUID from inventory or an approved display ID from list_monitors; no chooser or guessed target is used."
+        }
         "firefox_shared_process" => {
             "Use a dedicated Firefox process/profile or exact-window semantic actions; do not focus another user's Firefox window."
         }
@@ -7626,7 +7677,13 @@ fn error_recovery_hint(reason: &str) -> Option<&'static str> {
 
 fn classify_error_reason(message: &str, kind: ErrorKind) -> &'static str {
     let lower = message.to_ascii_lowercase();
-    if lower.contains("firefox shared-process") {
+    if lower.contains("local capture authorization failed")
+        || lower.contains("local capture access denied")
+    {
+        "local_capture_permission_denied"
+    } else if lower.contains("capture requires an explicit window uuid") {
+        "capture_exact_target_required"
+    } else if lower.contains("firefox shared-process") {
         "firefox_shared_process"
     } else if lower.contains("not a native wayland") {
         "native_wayland_required"
@@ -7768,7 +7825,11 @@ fn policy_error_kind(err: &Error) -> ErrorKind {
 
 fn classify_error_message(message: &str) -> ErrorKind {
     let lower = message.to_ascii_lowercase();
-    if lower.contains("firefox shared-process")
+    if lower.contains("local capture access denied")
+        || lower.contains("local capture authorization failed")
+    {
+        ErrorKind::PolicyDenied
+    } else if lower.contains("firefox shared-process")
         || lower.contains("not a native wayland")
         || lower.contains("target did not bind the agent-seat input device")
     {
@@ -9588,6 +9649,7 @@ mod tests {
     #[test]
     fn post_action_conditions_distinguish_stability_and_change() {
         let observation = |id: &str| Observation {
+            visual_wait: None,
             active_window: Some(WindowInfo {
                 id: id.to_string(),
                 app_id: Some("org.example.App".to_string()),
@@ -10044,6 +10106,7 @@ mod tests {
             id: Uuid::nil(),
             ok: true,
             observation: Some(Observation {
+                visual_wait: None,
                 active_window: None,
                 target_window: None,
                 windows: Vec::new(),
@@ -10111,6 +10174,7 @@ mod tests {
             id: Uuid::nil(),
             ok: true,
             observation: Some(Observation {
+                visual_wait: None,
                 active_window: None,
                 target_window: None,
                 windows: Vec::new(),
@@ -11025,6 +11089,7 @@ mod tests {
                 settle_timeout_ms: 1_000,
                 settle_interval_ms: 100,
                 image: Some(libseatgeist::PostActionImageOptions {
+                    visual_wait: None,
                     session_id,
                     output: temp_test_path("owner-gate-post-action.png"),
                     max_edge: Some(800),

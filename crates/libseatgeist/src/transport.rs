@@ -15,7 +15,7 @@ pub fn send(
 ) -> Result<DaemonResponse, serde_json::Error> {
     send_with_timeout(socket, request, RESPONSE_TIMEOUT)
 }
-fn send_with_timeout(
+pub fn send_with_timeout(
     socket: &Path,
     request: &DaemonRequestEnvelope,
     timeout: Duration,

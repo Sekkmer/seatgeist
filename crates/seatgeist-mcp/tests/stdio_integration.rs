@@ -297,7 +297,19 @@ fn mcp_core_caches_readiness_until_another_tool_call() -> Result<()> {
         ],
     )?;
     assert_eq!(responses.len(), 4);
-    assert_eq!(responses[0]["result"], responses[1]["result"]);
+    let without_usage = |index: usize, count: u64| {
+        let mut result = responses[index]["result"].clone();
+        let usage = result["structuredContent"]
+            .as_object_mut()
+            .expect("tool usage counters")
+            .remove("usage")
+            .expect("tool usage counters");
+        assert_eq!(usage["mcp_calls"], 1);
+        assert_eq!(usage["daemon_requests"], count);
+        assert!(usage["elapsed_ms"].is_u64());
+        result
+    };
+    assert_eq!(without_usage(0, 1), without_usage(1, 0));
     assert_eq!(
         responses[2]["result"]["structuredContent"]["type"],
         "panic_stop"

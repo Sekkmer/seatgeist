@@ -6,7 +6,7 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use libseatgeist::{
     CaptureFrameResult, CaptureOpenRequest, CaptureSessionRequest, CaptureSessionStatus,
     CaptureSnapshotRequest, CaptureSourceKind, CaptureWaitRequest, CaptureWaitResult,
@@ -187,7 +187,7 @@ impl CaptureSessionStore {
         let mut state = self.state.lock().await;
         Self::prune_ended(&mut state);
         let owner_identity = owner.identity();
-        let direct_exact_window = is_direct_exact_window(&requested_source);
+        let direct_exact_window = is_direct_exact_source(&requested_source);
         let owner_pending = state
             .pending
             .values()
@@ -269,10 +269,33 @@ impl CaptureSessionStore {
     pub(crate) async fn status(&self) -> CaptureSessionStatus {
         self.reap_ended().await;
         let state = self.state.lock().await;
+        // A pending chooser is the operator's actionable global state, even
+        // while another agent owns an exact-window session. Never attribute
+        // that dialog to an arbitrary active session or guess among opens.
+        let pending = state
+            .pending
+            .values()
+            .find(|pending| !pending.direct_exact_window)
+            .or_else(|| {
+                (state.pending.len() == 1)
+                    .then(|| state.pending.values().next())
+                    .flatten()
+            });
+        if let Some(pending) = pending {
+            return empty_capture_status(
+                !state.sessions.is_empty(),
+                true,
+                Some(&pending.requested_source),
+                Some(&pending.owner),
+                None,
+            );
+        }
         if state.sessions.len() == 1
             && let Some(slot) = state.sessions.values().next()
         {
-            return status_from_slot(slot, None);
+            let mut status = status_from_slot(slot, None);
+            status.opening = !state.pending.is_empty();
+            return status;
         }
         empty_capture_status(
             !state.sessions.is_empty(),
@@ -499,6 +522,30 @@ impl CaptureSessionStore {
         Ok(())
     }
 
+    /// Reproduce the scale of the actual guarded preview. Re-encoding at
+    /// another edge would look like a change even with identical content.
+    pub(crate) async fn comparison_edge(&self, id: &str, revision: &str) -> Result<u32> {
+        let state = self.state.lock().await;
+        let slot = state
+            .sessions
+            .get(id)
+            .context("no active capture session with that id")?;
+        if slot.latest_frame_user_invalidated {
+            bail!("capture frame invalidated by user input");
+        }
+        let frame = slot
+            .latest_frame
+            .as_ref()
+            .context("capture session has no captured frame")?;
+        if frame.revision != revision {
+            bail!("capture revision is stale; obtain a fresh frame");
+        }
+        Ok(frame
+            .screenshot
+            .output_width
+            .max(frame.screenshot.output_height))
+    }
+
     pub(crate) async fn resolve_capture_output_point(
         &self,
         session_id: &str,
@@ -648,11 +695,13 @@ fn capture_target_lost(message: &str) -> bool {
         || lower.contains("invalid window requested")
 }
 
-fn is_direct_exact_window(source: &CaptureSource) -> bool {
+fn is_direct_exact_source(source: &CaptureSource) -> bool {
     matches!(
         source,
         CaptureSource::Window {
             requested_window_id: Some(_)
+        } | CaptureSource::Monitor {
+            requested_monitor_id: Some(_)
         }
     )
 }
@@ -723,7 +772,8 @@ fn empty_capture_status(
         owner_pid: owner.map(SessionOwner::pid),
         owner_scope: owner.map(|owner| owner.scope().as_str().to_string()),
         latest_revision: None,
-        consent_required: false,
+        consent_required: opening
+            && requested_source.is_some_and(|source| !is_direct_exact_source(source)),
         occlusion_possible: false,
         sticky_target_bound: false,
         target_window_id: None,
@@ -1173,6 +1223,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn visual_samples_confirm_stability_but_never_confirm_an_unchanged_baseline() {
+        use libseatgeist::{PostActionImageOptions, VisualWait};
+        let store = CaptureSessionStore::default();
+        store
+            .install(mock_session("capture-1"), Some("window-1".into()))
+            .await;
+        let mut image = PostActionImageOptions {
+            session_id: "capture-1".into(),
+            output: "/tmp/unused-mock-frame.png".into(),
+            max_edge: Some(640),
+            timeout_ms: 2000,
+            visual_wait: Some(VisualWait::Stable),
+        };
+        let (frame, wait) = crate::post_action_capture::sample(&image, &store)
+            .await
+            .expect("expected mock capture");
+        let wait = wait.expect("expected mock capture");
+        assert!(wait.confirmed);
+        assert_eq!(wait.samples, 2);
+        assert!(
+            store
+                .comparison_edge(&image.session_id, "stale")
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            store
+                .comparison_edge(&image.session_id, &frame.revision)
+                .await
+                .expect("expected mock capture"),
+            frame
+                .screenshot
+                .output_width
+                .max(frame.screenshot.output_height)
+        );
+        image.timeout_ms = 50;
+        image.visual_wait = Some(VisualWait::Change {
+            after_revision: frame.revision.clone(),
+        });
+        let (_, wait) = crate::post_action_capture::sample(&image, &store)
+            .await
+            .expect("expected mock capture");
+        assert!(!wait.expect("expected mock capture").confirmed);
+        store.invalidate_latest_frames_for_window("window-1").await;
+        assert!(
+            store
+                .comparison_edge(&image.session_id, &frame.revision)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
     async fn same_window_physical_activity_invalidates_only_matching_preview_frames() {
         let store = CaptureSessionStore::default();
         store
@@ -1354,6 +1457,84 @@ mod tests {
                 .is_err(),
             "chooser-backed portal sessions remain globally serialized"
         );
+    }
+
+    #[tokio::test]
+    async fn global_status_identifies_pending_chooser_without_hiding_active_sessions() {
+        let store = CaptureSessionStore::default();
+        let exact = |id: &str| CaptureSource::Window {
+            requested_window_id: Some(id.to_string()),
+        };
+        let first = store
+            .begin_open(exact("window-1"), SessionOwner::test_process(1))
+            .await
+            .expect("expected mock capture");
+        let status = store.status().await;
+        assert!(status.opening);
+        assert!(!status.active);
+        assert!(!status.consent_required);
+        assert_eq!(status.owner_pid, Some(1));
+        assert_eq!(status.requested_window_id.as_deref(), Some("window-1"));
+        store
+            .finish_open(first, mock_session("active"))
+            .await
+            .expect("expected mock capture");
+        for (pid, id) in [(2, "window-2"), (3, "window-3")] {
+            store
+                .begin_open(exact(id), SessionOwner::test_process(pid))
+                .await
+                .expect("expected mock capture");
+        }
+        let status = store.status().await;
+        assert!(status.active && status.opening);
+        assert_eq!(status.session_id.as_deref(), Some("active"));
+
+        let owner = SessionOwner::test_process(4);
+        let chooser = store
+            .begin_open(
+                CaptureSource::Window {
+                    requested_window_id: None,
+                },
+                owner.clone(),
+            )
+            .await
+            .expect("expected mock capture");
+        let status = store.status().await;
+        assert!(status.active && status.opening && status.consent_required);
+        assert_eq!(status.owner_pid, Some(4));
+        assert_eq!(status.requested_source_type.as_deref(), Some("window"));
+        assert_eq!(status.requested_source_id, None);
+        assert_eq!(status.session_id, None);
+        assert!(!status.sticky_target_bound);
+        let owned = store.status_for_owner(&owner).await;
+        assert!(owned.opening && owned.consent_required);
+        assert!(!owned.active);
+        let other = store.status_for_owner(&SessionOwner::test_process(9)).await;
+        assert!(!other.opening && !other.consent_required);
+        assert_eq!(other.owner_pid, None);
+        store.fail_open(chooser).await;
+        assert_eq!(store.status().await.session_id.as_deref(), Some("active"));
+    }
+
+    #[tokio::test]
+    async fn ambiguous_exact_pending_status_does_not_guess_an_owner() {
+        let store = CaptureSessionStore::default();
+        for pid in [1, 2] {
+            store
+                .begin_open(
+                    CaptureSource::Window {
+                        requested_window_id: Some(format!("window-{pid}")),
+                    },
+                    SessionOwner::test_process(pid),
+                )
+                .await
+                .expect("expected mock capture");
+        }
+        let status = store.status().await;
+        assert!(status.opening);
+        assert!(!status.active && !status.consent_required);
+        assert_eq!(status.owner_pid, None);
+        assert_eq!(status.requested_source_id, None);
     }
 
     #[tokio::test]

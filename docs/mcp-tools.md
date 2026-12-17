@@ -88,12 +88,11 @@ coordinates, and can include overlapping windows. It cannot be combined with
 or geometry mapping. Core `snapshot`/`wait` never use either compatibility
 mode.
 
-Action tools accept an opt-in `include_image=true` post-action result. Supply
+Action tools accept `include_image=true` for a post-action result. Supply
 `capture_session_id` (or use the same sticky `session_id` on a raw action); the
 daemon validates that the retained session is live, pinned, and matches the
 action's sticky target, target-window guard, focus destination, or exact
-active-window guard before executing the action. After settling it reads one
-bounded retained frame, places the frame revision and path in the observation,
+active-window guard before executing the action. After settling it samples the retained session, places the frame revision and path in the observation,
 and returns native MCP image content in the same call. This path never opens a
 portal dialog or falls back to desktop capture. Capture start/finish records
 share the parent action id; image artifact metadata remains opt-in.
@@ -194,15 +193,20 @@ The retained capture daemon protocol methods are `window_capture_open`,
 generic expert `capture_open`, `capture_session_status`, `capture_session_renew`, `capture_snapshot`, `capture_wait`, and
 `capture_session_close`. The CLI groups these as `seatgeist-cli capture
 open|status|renew|snapshot|wait|close`; `capture open --source
-window|monitor|virtual-output` selects the exact retained source contract.
+window|monitor` selects the exact retained source contract. Opens require an
+explicit window UUID or approved display ID. Missing IDs and virtual outputs
+fail before any portal request. Local permission authenticates MCP clients;
+the CLI remains the operator's global status/deployment diagnostic, not an
+alternate way to claim an MCP capture grant.
 Open and frame acquisition are observe-policy
 requests; status, identity-validated renew, and id-checked close are policy-class lifecycle operations.
 Every call is journaled, while output paths become journal artifacts only when
 artifact metadata is explicitly enabled.
 
-Exact KWin window sessions are parallel: each trusted client owner may keep up
-to four, and different owners do not block one another. Chooser-backed portal
-sessions remain globally serialized. A retained frame reports its preview
+Exact KWin window/display sessions are parallel: each trusted client owner may
+keep up to four, and different owners do not block one another. Legacy internal
+chooser-backed sessions remain globally serialized but normal capture opens
+never select that backend. A retained frame reports its preview
 dimensions, source extent, scale, and `capture_output -> source` transform.
 When a pointer coordinate was measured on that preview, pass
 `coordinate_space="capture_output"`, the frame's `session_id`, and its exact
@@ -228,6 +232,64 @@ remains usable by later CLI invocations, and `seatgeist-cli capture status` is
 the explicit global operator view used by the guarded daemon deployment
 workflow. Agents must not close another owner's session merely to unblock a
 deployment.
+
+If a legacy chooser-backed open is pending, global CLI status prioritizes that
+request's `owner_pid`, `owner_tool`, and requested source over existing exact
+sessions, with `opening=true` and `consent_required=true`. `active=true` can
+still indicate other live sessions; no session id is returned for the pending
+request. Multiple pending exact opens do not imply a chooser or authorize
+guessing an owner. For routine agent window work, use inventory followed by
+`window_session operation=open requested_window_id=<exact KWin UUID>`; this
+avoids portal consent entirely under the existing application policy. Generic
+opens no longer implicitly request portal selection. They reject missing
+targets rather than producing a picker.
+
+### Revocable local capture permission
+
+The operator configures an owner-only permission document at
+`$XDG_CONFIG_HOME/seatgeist/local-capture-access.json`. It grants no portal,
+network publication, input, or remote-control credentials. Enable only the
+intended local sources (display IDs come from `seatgeist-cli monitors`):
+
+```sh
+python3 scripts/local-capture-permission.py enable --allow-exact-windows --display-id HDMI-A-1
+python3 scripts/local-capture-permission.py status
+python3 scripts/local-capture-permission.py revoke
+```
+
+The HDMI connector above is an example, not a default. Missing/disabled/malformed
+permission fails closed. Revocation takes effect on the next retained frame,
+including waits and post-action images, without a daemon restart; changing the
+grant generation also invalidates existing sessions even after reenabling.
+Metadata/status and closing a session remain possible. Permission changes get
+an owner-only audit event alongside the document. Screenshot files already
+delivered are not remotely recalled or deleted by revocation.
+
+The grant pins the installed MCP executable SHA-256. For each capture, the
+daemon authenticates the socket peer PID/UID, live process start time, parent,
+and kernel AOF agent cgroup. Its Codex parent must itself be a live direct
+child of systemd's current `aof-supervisor.service` MainPID, with the same
+exact supervisor-generation/agent runtime cgroup. Neither a caller-provided
+tool/agent name nor `/proc/comm` alone grants permission. The local systemd
+service identity and AOF cgroup layout are an explicitly checked integration:
+unavailable or changed authentication fails closed, with no portal fallback.
+No AOF operator/control API access is granted to the Seatgeist daemon.
+An enrolled remote host with an existing `aof-remote.service` grant must
+match that unit's MainPID, delegated supervisor cgroup and exact worker
+ancestry. This route permits only exact windows, even when display IDs exist
+in the document. The enable command above creates a desktop grant. Do not
+replace an enrolled host's permission with it.
+
+Windows retain exact UUID/app/PID/process-generation identity and existing app
+policy. Display IDs must be explicitly listed in the grant and match the live
+KWin monitor inventory/layout; no active-display inference is used. The direct
+backend calls ScreenShot2 `CaptureScreen(name)` (not workspace or interactive
+capture) and checks returned dimensions/scale. Display sessions are observation
+only. Protected or other-user windows, unknown process ownership, or a changed
+display layout block display capture rather than sampling through them. The
+same checks run before and after frames. This permission is not an OS security
+boundary against another program that can already modify the same user's
+configuration, executable, or user-service manager.
 
 High-level semantic actions accept a target-window guard independently of the
 active-window guard. MCP and the core `seatgeist.act` facade use
@@ -349,6 +411,64 @@ args = ["--stdio"]
 The plugin bundle points at `plugin/.mcp.json` through `.codex-plugin/plugin.json`, so an installed plugin can provide the same MCP server config. The `seatgeist-mcp` binary must be on `PATH` for the current initial config.
 
 The plugin bundle is validated by `make validate-plugin`, and the validator is included in `make verify`.
+
+### Fewer calls for exact windows
+
+Use `window_session(operation="inspect", requested_window_id=UUID)` for a single
+observation. It opens one exact lease, reads one bounded preview, and attempts
+to release only that lease even if the frame fails. Inspect the
+`inspection.released` flag. A cleanup error includes the session ID and is a
+tool error. A released frame cannot be used for later input.
+
+For repeated work, choose `operation="open", first_frame=true`. The usual
+session status remains in `structuredContent.data` and the actionable
+`first_frame` contains the frame revision, dimensions, and transform.
+`window_capture_open` supports the same flag. Both forms accept `max_edge`
+and `include_image` for the preview. Plain open retains its existing default.
+If the read fails after a successful open, the first frame reports unavailable
+and the caller keeps the lease. Inspect the failure or close the lease instead
+of opening a second one.
+
+A click or drag with a sticky session and capture revision includes a stability check and image
+by default when observation is enabled. Explicit `include_image=true` without
+a visual condition keeps the single-frame path. Use `include_image=false` for an
+input-only step. Reuse the returned observation revision for the next preview
+action. Verify the app state separately from input delivery.
+
+* `visual_wait="change"` compares the latest session preview against
+  `visual_after_revision` or the action's `capture_revision`. The daemon
+  validates the baseline before input and preserves its scale.
+* `visual_wait="stable"` requires consecutive identical frames at least
+  100 ms apart. `"changed_stable"` also requires a different revision from
+  the baseline. Check `data.observation.visual_wait.confirmed`. The daemon
+  limits sampling to 32 frames and the `image_timeout_ms` budget (1500 ms by
+  default). An in-flight frame can finish later and cannot confirm after the
+  deadline. Missing frames and timeouts never cause another dispatch.
+* `wait_for_element="Done"` requests a visible, showing, non-sensitive
+  AT-SPI node with that exact name after a session-bound raw action or an
+  exact semantic action. Read `element_wait.status` and reuse the qualified
+  `ref_id` only when visible. The client checks up to six bounded snapshots,
+  each at most 128 nodes and eight levels, with a total observation budget
+  of `element_timeout_ms` (default 5000, maximum 10000). Multiple matches
+  are ambiguous. A partial tree cannot prove absence or global uniqueness.
+
+`launch_no_new_window` retains its error and adds `launch_observation` when
+inventory is available. The comparison includes the fresh inventory revision,
+active window change, up to five new UUID/app/PID candidates and up to five
+possible existing app matches. These observations confer no ownership. They
+cannot prove reuse or exclude a transient focus change.
+
+`structuredContent.usage` reports one MCP call, daemon request count and
+elapsed milliseconds. Cached readiness can issue zero requests. Count actual
+model turns separately because one agent execution can make several calls.
+No payloads or additional telemetry files are recorded.
+
+Accessibility diagnosis distinguishes an unreachable bus
+(`accessibility_bus_unavailable`), a process with no published window
+(`accessibility_no_window`), a deadline, failed discovery, an identity mismatch,
+ambiguous matches, and stale or expired refs. Check the returned recovery hint.
+Never substitute a different window. Protect the desktop bus during app tests
+by using a private session bus and runtime directory for test brokers.
 
 ### Accessibility snapshots, refs, and skeletons
 
